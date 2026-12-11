@@ -86,7 +86,7 @@ export async function adminContentBody(request, env, resourceLabel) {
 
 export function contentSyncResponse(result, fields) {
   return json(result.accepted
-    ? { ok: true, ...fields, sync_revision: result.sync_revision }
+    ? { ok: true, ...fields, sync_revision: result.sync_revision, content_verified: true }
     : { ok: false, uid: fields.uid, error: "sync revision conflict or unavailable endpoints",
       sync_revision: result.sync_revision }, result.accepted ? 200 : 409);
 }
@@ -128,7 +128,9 @@ export async function handleAnchorCreate(request, env) {
     ? Math.floor(Date.now() / 1000)
     : Math.floor(createdDate.getTime() / 1000);
   await ensureAnchorsTable(env);
-  const result = await applyContentSync(env, "anchors", uid, pre.syncRevision, (gate, gateValues) => [env.DB.prepare(
+  const mutation = [Math.floor(createdDate.getTime() / 1000), anchorTime,
+    timePrecision, horizon, project, title, content, badge, badgeKind];
+  const result = await applyContentSync(env, "anchors", uid, pre.syncRevision, mutation, (gate, gateValues) => [env.DB.prepare(
     `INSERT INTO anchors(
        uid, created_ts, anchor_time, time_precision, horizon, project, title, content, badge, badge_kind
      ) SELECT ?,?,?,?,?,?,?,?,?,? WHERE ${gate}
@@ -162,7 +164,7 @@ export async function handleEssayCreate(request, env) {
   const uid = pre.uid;
   await runDdlOnce(env, TABLE_ESSAYS);
   if (body.published !== true) {
-    const result = await applyContentSync(env, "essays", uid, pre.syncRevision, (gate, gateValues) => [
+    const result = await applyContentSync(env, "essays", uid, pre.syncRevision, null, (gate, gateValues) => [
       env.DB.prepare(`DELETE FROM essays WHERE uid = ? AND ${gate}`).bind(uid, ...gateValues),
     ]);
     return contentSyncResponse(result, { uid, published: false });
@@ -187,7 +189,9 @@ export async function handleEssayCreate(request, env) {
   const updatedTs = Number.isNaN(updatedDate.getTime())
     ? Math.floor(Date.now() / 1000)
     : Math.floor(updatedDate.getTime() / 1000);
-  const result = await applyContentSync(env, "essays", uid, pre.syncRevision, (gate, gateValues) => [env.DB.prepare(
+  const mutation = [Math.floor(createdDate.getTime() / 1000), Math.floor(updatedDate.getTime() / 1000),
+    displayOrder, title, content];
+  const result = await applyContentSync(env, "essays", uid, pre.syncRevision, mutation, (gate, gateValues) => [env.DB.prepare(
     `INSERT INTO essays(
        uid, created_ts, updated_ts, display_order, title, content
      ) SELECT ?,?,?,?,?,? WHERE ${gate}
@@ -236,7 +240,8 @@ export async function handleMemoryCreate(request, env) {
     ? Math.floor(Date.now() / 1000)
     : Math.floor(createdDate.getTime() / 1000);
   await ensureMemoriesTable(env);
-  const result = await applyContentSync(env, "memories", uid, pre.syncRevision, (gate, gateValues) => [env.DB.prepare(
+  const mutation = [Math.floor(createdDate.getTime() / 1000), memoryTime, timePrecision, perspective, source, content];
+  const result = await applyContentSync(env, "memories", uid, pre.syncRevision, mutation, (gate, gateValues) => [env.DB.prepare(
     `INSERT INTO memories(
        uid, created_ts, memory_time, time_precision, memory_date,
        perspective, source, title, content

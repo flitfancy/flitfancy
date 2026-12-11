@@ -4,10 +4,12 @@ import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("../docs/assets/console.js", import.meta.url), "utf8");
 const schedulerSource = fs.readFileSync(new URL('../docs/assets/refresh-scheduler.js', import.meta.url), 'utf8');
-async function run(status, fault = "", page = "presence", publicHost = false, signedIn = true, bfcache = false, toggleSensors = false) {
+async function run(status, fault = "", page = "presence", publicHost = false, signedIn = true, bfcache = false, toggleSensors = false, savedSensorMode = null) {
   const notices = [], requests = [], lifecycle = {};
   let audioStarts = 0, sensorRenders = 0, retries = 0, launcherStarts = 0, chatStarts = 0, publicReads = 0;
   let adminOptions, audioOptions, activityOptions, heartbeatOptions, heartbeatCreates = 0, activityStarts = 0, activityClears = 0;
+  let tianxinReads = 0;
+  let readTianxinWords;
   const chatStates = [];
   const html = fs.readFileSync(new URL("../docs/" + page + ".html", import.meta.url), "utf8");
   const statusElement = { textContent: "" };
@@ -17,12 +19,19 @@ async function run(status, fault = "", page = "presence", publicHost = false, si
   const chat = { start: () => { chatStarts++; }, setEnabled: noop, refreshPublicConfig: noop,
     updateState: value => chatStates.push(value) };
   const window = {
+    sessionStorage: {
+      getItem: () => savedSensorMode,
+      setItem: (_key, mode) => { savedSensorMode = mode; },
+      removeItem: () => { savedSensorMode = null; },
+    },
     FlitFancyCollectors: {create: () => ({start:noop,clearPrivate:noop,dispose:noop})},
     setTimeout, clearTimeout,
     addEventListener: (name, callback) => { lifecycle[name] = callback; },
     FlitFancyHeartbeats: { create: options => { heartbeatCreates++; heartbeatOptions = options; return {start:noop,refresh:noop,clearPrivate:noop,dispose:noop}; } },
     FlitFancySensorState: {}, FlitFancyConsoleOverview: {}, FlitFancyBridgeHash: {}, FlitFancyBridgeFiles: {},
+    FlitFancyPresenceTranspose: {readFlitime: async () => null, sensingSnapshot: () => '', compose: () => ({text:''})},
     FlitFancySensorOta: { create: () => ({start:noop,clearPrivate:noop,dispose:noop}) },
+    FlitFancyConsoleFlitime: { create: () => ({start:noop,setAuthenticated:noop,clearPrivate:noop,dispose:noop}) },
     FlitFancyConsoleBridge: { create: () => ({ start: noop, refresh: noop, clearPrivate: noop }) },
     FlitFancyConsoleActivity: { create: options => {
       activityOptions = options;
@@ -51,6 +60,10 @@ async function run(status, fault = "", page = "presence", publicHost = false, si
       return { start: noop, token: () => signedIn ? 'fixture-session' : '', setLoginRequired: value => notices.push(value) };
     } },
     FlitFancyConsoleDialogue: { create: () => chat },
+    FlitFancyTianxin: { create: options => {
+      readTianxinWords = options.readWords;
+      return {setAuthenticated:noop, refresh:async () => { tianxinReads++; return {ok:true}; }};
+    } },
     FlitFancyConsoleGPT: { create: () => ({start: noop, setAuthenticated: noop, clearPrivate: noop, dispose: noop, refreshStatus: async () => ({ok:true})}) },
     FlitFancyGPTSettings: { create: () => ({start: noop, setAuthenticated: noop, clearPrivate: noop, dispose: noop}) },
     FlitFancyConsultations: { create: () => ({start: noop, setAuthenticated: noop, clearPrivate: noop, dispose: noop, refresh: async () => ({ok:true})}) },
@@ -95,6 +108,8 @@ async function run(status, fault = "", page = "presence", publicHost = false, si
       querySelector: selector => {
         const role = selector.match(/data-role="([^"]+)"/);
         if (role && !html.includes('data-role="' + role[1] + '"')) return null;
+        const flitime = selector.match(/data-flitime="([^"]+)"/);
+        if (flitime && !html.includes('data-flitime="' + flitime[1] + '"')) return null;
         if (selector.includes('sensor-source-toggle')) return sensorToggle;
         if (selector.includes('sensor-source"')) return sensorSource;
         return selector.includes("module-error-text") ? failureElement :
@@ -104,14 +119,22 @@ async function run(status, fault = "", page = "presence", publicHost = false, si
     fetch: async () => { publicReads++; return { ok: true, json: async () => ({ rows: [] }) }; },
   });
   await new Promise(resolve => setImmediate(resolve));
+  if (readTianxinWords) await readTianxinWords();
   if (toggleSensors) {
-    assert.equal(sensorToggle.hidden,false, 'authenticated administrators can choose local live data');
+    assert.equal(sensorToggle.hidden,false, 'authenticated administrators can choose the sensor source');
+    assert.equal(sensorSource.textContent,'本机实时');
     sensorToggle.click();
     await new Promise(resolve => setImmediate(resolve));
-    assert.ok(requests.includes('/api/sensors/latest'), 'local data is requested only after choosing it');
+    assert.equal(sensorSource.textContent,'公开快照');
+    assert.equal(savedSensorMode,'public', 'switching to the public snapshot is an explicit choice');
+    sensorToggle.click();
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(sensorSource.textContent,'本机实时');
+    signedIn = false;
     adminOptions.onSignedOut();
     assert.equal(sensorToggle.hidden,true, 'logout hides the private data switch');
+    assert.equal(savedSensorMode,null, 'logout clears the source preference with the private session');
+    assert.equal(sensorSource.textContent,'等待公开快照');
   }
   if (bfcache) {
     lifecycle.pagehide?.({persisted:true});
@@ -120,14 +143,18 @@ async function run(status, fault = "", page = "presence", publicHost = false, si
   }
   lifecycle.pagehide?.();
   return { notices, statusElement, audioStarts, sensorRenders, failureElement, retries,
-    launcherStarts, chatStarts, requests, publicReads, adminOptions, audioOptions, chatStates,
+    launcherStarts, chatStarts, requests, publicReads, tianxinReads, adminOptions, audioOptions, chatStates,
     activityOptions, activityStarts, heartbeatOptions, heartbeatCreates, activityClears: () => activityClears };
 }
 const unauthorized = await run(401);
 assert.deepEqual(unauthorized.notices, [true], "401 must close the management panel while preserving the hidden login entry");
 assert.match(unauthorized.statusElement.textContent, /登录/);
 assert.deepEqual((await run(200)).notices, [false], "successful refresh must clear login-required state");
-assert.deepEqual((await run(200, '', 'presence', false, false)).notices, [true], 'public status success must not imply administrator login');
+const signedOut = await run(200, '', 'presence', false, false);
+assert.deepEqual(signedOut.notices, [true], 'public status success must not imply administrator login');
+assert.equal(signedOut.tianxinReads, 0, 'signed-out users must not load Tianxin records');
+assert.ok(signedOut.publicReads > 0, 'signed-out presence loads the public snapshot');
+assert.ok(!signedOut.requests.includes('/api/sensors/latest'), 'signed-out presence does not load live readings');
 assert.deepEqual((await run(503)).notices, [], "server failure must not be misidentified as a login failure");
 for (const fault of ["missing-dialogue", "broken-dialogue"]) {
   const result = await run(200, fault);
@@ -149,8 +176,12 @@ assert.equal(persistent.audioStarts, 1);
 assert.ok(persistent.sensorRenders >= 2);
 assert.match(persistent.failureElement.textContent, /对话/);
 const presence = await run(200);
-assert.ok(presence.publicReads > 0, 'administrators see the same public sensor snapshot by default');
-assert.ok(!presence.requests.includes('/api/sensors/latest'), 'local sensor data is an explicit private view');
+assert.equal(presence.tianxinReads, 0, 'presence does not load Tianxin records');
+assert.equal(presence.publicReads, 0, 'signed-in presence defaults to local readings');
+assert.ok(presence.requests.includes('/api/sensors/latest'), 'signed-in presence reads live sensors');
+const publicChoice = await run(200, '', 'presence', false, true, false, false, 'public');
+assert.ok(publicChoice.publicReads > 0, 'explicit public choice is restored after navigation');
+assert.ok(!publicChoice.requests.includes('/api/sensors/latest'));
 await run(200, '', 'presence', false, true, false, true);
 assert.equal(presence.heartbeatCreates, 0, 'presence no longer owns a tab heartbeat publisher');
 assert.equal(presence.activityStarts, 1, 'presence initializes private usage module');
@@ -184,10 +215,29 @@ assert.equal(servicesFailure.launcherStarts, 1, "service rendering failure must 
 assert.deepEqual(servicesFailure.notices, [false]);
 assert.match(servicesFailure.failureElement.textContent, /服务状态/);
 const publicPresence = await run(200, "", "presence", true);
+assert.equal(publicPresence.tianxinReads, 0, 'public presence must not request Tianxin records');
 assert.equal(publicPresence.publicReads, 1);
 assert.equal(publicPresence.chatStarts, 1);
 assert.deepEqual(publicPresence.requests, [], "public presence must not use private status APIs");
 assert.equal(publicPresence.failureElement.textContent, "");
+const tianxin = await run(200, '', 'tianxin');
+assert.equal(tianxin.tianxinReads, 1, 'private Tianxin loads saved rounds');
+assert.equal(tianxin.chatStarts, 1, 'Tianxin starts the shared dialogue');
+assert.equal(tianxin.audioStarts, 0, 'Tianxin does not load audio controls');
+assert.equal(tianxin.adminOptions.pageName, 'tianxin.html', 'login returns to Tianxin');
+assert.ok(tianxin.requests.includes('/api/audio/status'), 'Tianxin reuses the shared dialogue state');
+assert.ok(tianxin.requests.includes('/api/sensors/latest'), 'signed-in Tianxin defaults to local readings');
+assert.equal(tianxin.publicReads, 0);
+const tianxinPublicChoice = await run(200, '', 'tianxin', false, true, false, false, 'public');
+assert.equal(tianxinPublicChoice.publicReads, 1, 'Tianxin uses the explicit public source chosen on presence');
+assert.ok(!tianxinPublicChoice.requests.includes('/api/sensors/latest'));
+const signedOutTianxin = await run(200, '', 'tianxin', false, false);
+assert.equal(signedOutTianxin.tianxinReads, 0, 'signed-out Tianxin does not load records');
+assert.ok(!signedOutTianxin.requests.includes('/api/audio/status'), 'signed-out Tianxin does not load private chat');
+const publicTianxin = await run(200, '', 'tianxin', true);
+assert.equal(publicTianxin.chatStarts, 0, 'public Tianxin does not start visitor or private chat');
+assert.deepEqual(publicTianxin.requests, [], 'public Tianxin does not request private APIs');
+assert.equal(publicTianxin.failureElement.textContent, '');
 const publicConsole = await run(200, "", "console", true);
 assert.equal(publicConsole.publicReads, 0);
 assert.equal(publicConsole.chatStarts, 0);

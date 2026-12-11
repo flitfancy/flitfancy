@@ -11,37 +11,40 @@
 
 @layer tokens {
 :root {
-  --fs-min: 16px;
-  /* 字号体系（px 档位按 16px 根字号折算；后续调字号只改这里） */
-  --hero-cap: 139px;   /* 首页标题与副标题共用的封顶字号（÷7 比例的唯一出处） */
-  --fs-hero: clamp(40px, min(9vw, 13vh), var(--hero-cap));
-  --fs-hero-sub: max(var(--fs-min), clamp(14px, min(9vw, 13vh, var(--hero-cap)) / 7, 21px));
-  --fs-hero-mobile: clamp(30px, 9.5vw, 46px);
-  --fs-h1-wide: clamp(2.375rem, 7vw, 4.5rem);
-  --fs-h1: clamp(1.875rem, 5vw, 3rem);
-  --fs-h1-mobile: clamp(1.5rem, 8vw, 2.125rem);
-  --fs-head-1: clamp(1.35rem, 2.5vw, 2rem);
-  --fs-head-2: clamp(1.125rem, 1.8vw, 1.75rem);
-  --fs-text: max(var(--fs-min), clamp(0.9375rem, 1.4vw, 1.25rem));
-  --fs-text-sm: max(var(--fs-min), clamp(0.8125rem, 1.2vw, 1rem));
-  --fs-text-xs: max(var(--fs-min), clamp(0.75rem, 1.2vw, 0.9375rem));
-  --fs-text-xxs: max(var(--fs-min), clamp(0.6875rem, 1.1vw, 0.875rem));
-  --fs-sub: 1.0625rem;
-  --fs-body: clamp(16px, 1.1vw, 19px);
-  --fs-small: max(var(--fs-min), 0.9rem);
-  --fs-meta: max(var(--fs-min), 0.8125rem);
-  --fs-caption: max(var(--fs-min), 0.6875rem);
+  /* 保留 rem 的基准，在每个显示字号上叠加同一像素值。 */
+  --fs-root: clamp(16px, 1.1vw, 19px);
+  --fs-offset: 3px;
+  --fs-footer-lyrics: 24px;
+  --fs-min: 19px; /* 实际最小字号，Canvas 图表也直接读取这个值。 */
+  --hero-cap: 139px;
+  --fs-hero: calc(clamp(40px, min(9vw, 13vh), var(--hero-cap)) + var(--fs-offset));
+  --fs-hero-sub: max(var(--fs-min), calc(clamp(14px, min(9vw, 13vh, var(--hero-cap)) / 7, 21px) + var(--fs-offset)));
+  --fs-hero-mobile: calc(clamp(30px, 9.5vw, 46px) + var(--fs-offset));
+  --fs-h1-wide: calc(clamp(2.375rem, 7vw, 4.5rem) + var(--fs-offset));
+  --fs-h1: calc(clamp(1.875rem, 5vw, 3rem) + var(--fs-offset));
+  --fs-h1-mobile: calc(clamp(1.5rem, 8vw, 2.125rem) + var(--fs-offset));
+  --fs-head-1: calc(clamp(1.35rem, 2.5vw, 2rem) + var(--fs-offset));
+  --fs-head-2: calc(clamp(1.125rem, 1.8vw, 1.75rem) + var(--fs-offset));
+  --fs-text: max(var(--fs-min), calc(clamp(0.9375rem, 1.4vw, 1.25rem) + var(--fs-offset)));
+  --fs-text-sm: max(var(--fs-min), calc(clamp(0.8125rem, 1.2vw, 1rem) + var(--fs-offset)));
+  --fs-text-xs: max(var(--fs-min), calc(clamp(0.75rem, 1.2vw, 0.9375rem) + var(--fs-offset)));
+  --fs-text-xxs: max(var(--fs-min), calc(clamp(0.6875rem, 1.1vw, 0.875rem) + var(--fs-offset)));
+  --fs-sub: calc(1.0625rem + var(--fs-offset));
+  --fs-body: calc(var(--fs-root) + var(--fs-offset));
+  --fs-small: max(var(--fs-min), calc(0.9rem + var(--fs-offset)));
+  --fs-meta: max(var(--fs-min), calc(0.8125rem + var(--fs-offset)));
+  --fs-caption: max(var(--fs-min), calc(0.6875rem + var(--fs-offset)));
   /* 语义字号（按角色命名，不再用像素档位数字；新增字号先找现成角色） */
-  --fs-h2: 1.625rem;             /* 小节标题（.section h2） */
-  --fs-brand: 1.40625rem;        /* 站名与服务按钮 */
-  --fs-nav: 1.3125rem;           /* 导航链接 */
-  --fs-stat: 1.25rem;            /* 统计大数字与弹窗标题 */
-  --fs-quote: 1.1875rem;         /* 引言（关于页） */
-  --fs-panel-title: 1.125rem;    /* 面板标题（console-panel h2） */
-  --fs-base: 1rem;               /* 基准正文（表单/表格/代码数字） */
-  --fs-compact: max(var(--fs-min), 0.9375rem); /* 移动端导航/页脚 */
-  --fs-ui: max(var(--fs-min), 0.875rem);       /* 按钮/标签等界面文字 */
-  --fs-fine: max(var(--fs-min), 0.75rem);     /* 微小标注/徽章/卡片小字 */
+  --fs-h2: calc(1.625rem + var(--fs-offset));          /* 小节标题 */
+  --fs-brand: calc(1.40625rem + var(--fs-offset));     /* 站名与服务按钮 */
+  --fs-nav: calc(1.3125rem + var(--fs-offset));        /* 导航链接 */
+  --fs-stat: calc(1.25rem + var(--fs-offset));         /* 统计大数字与弹窗标题 */
+  --fs-quote: calc(1.1875rem + var(--fs-offset));      /* 引言 */
+  --fs-panel-title: calc(1.125rem + var(--fs-offset)); /* 面板标题 */
+  --fs-base: calc(1rem + var(--fs-offset));            /* 基准正文 */
+  --fs-compact: max(var(--fs-min), calc(0.9375rem + var(--fs-offset))); /* 移动端导航/页脚 */
+  --fs-ui: max(var(--fs-min), calc(0.875rem + var(--fs-offset)));       /* 按钮/标签 */
+  --fs-fine: max(var(--fs-min), calc(0.75rem + var(--fs-offset)));       /* 小字标注 */
   /* 字体与光晕令牌（源头约束：全站展示字体/文字光晕只此一处定义） */
   --font-body: "LXGW WenKai Screen", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
   --font-display: var(--font-body);
@@ -69,7 +72,7 @@
   --small-gradient: linear-gradient(105deg, #ffd166 0%, #3fd0e8 100%);
 }
 @media (max-width: 640px) {
-  :root { --fs-min: 14px; }
+  :root { --fs-min: 17px; }
 }
 }
 
@@ -115,7 +118,7 @@
 * { box-sizing: border-box; }
 
 html {
-  font-size: var(--fs-body);
+  font-size: var(--fs-root);
   scroll-behavior: smooth;
   scrollbar-gutter: stable;   /* 内容变高出现滚动条时视口宽度不跳（卡片不再忽窄忽宽） */
 }
@@ -126,13 +129,14 @@ body {
   display: flex;
   flex-direction: column;
   /* 给固定收束句留位（上下滑动时它始终贴在视口下端） */
-  padding-bottom: 74px;
+  padding-bottom: max(74px, var(--lyrics-footer-height, 0px));
   background:
     radial-gradient(1200px 600px at 75% -10%, rgba(245, 184, 75, 0.07), transparent 60%),
     radial-gradient(900px 500px at 10% 10%, rgba(232, 160, 180, 0.05), transparent 55%),
     var(--bg);
   color: var(--text);
   font-family: var(--font-body);
+  font-size: var(--fs-body);
   line-height: 1.75;
 }
 
@@ -219,12 +223,12 @@ input::file-selector-button {
   .nav nav {
     flex-wrap: wrap;
     justify-content: center;
-    gap: 6px 12px;
+    gap: 6px clamp(5px, 1.4vw, 12px);
   }
   .nav nav a {
     font-size: var(--fs-compact);
     letter-spacing: 0.05em;
-    padding: 6px 3px;
+    padding: 6px 2px;
   }
 }
 
@@ -757,7 +761,7 @@ main {
 /* 收束句固定贴底：上下滑动不随内容走 */
 /* 旅程页页脚两行（随笔 + 收束句），底部留白相应加高 */
 body.journal-page {
-  padding-bottom: 104px;
+  padding-bottom: max(104px, var(--lyrics-footer-height, 0px));
 }
 
 footer {
@@ -791,6 +795,17 @@ footer p {
   width: -webkit-fit-content;
   width: fit-content;
   margin: 0 auto;
+}
+
+footer[data-lyrics-active] > :not([data-role="footer-lyrics"]) {
+  display: none;
+}
+
+footer [data-role="footer-lyrics"] {
+  max-width: min(100%, 760px);
+  overflow-wrap: anywhere;
+  font-size: var(--fs-footer-lyrics);
+  line-height: 1.4;
 }
 
 /* footer 移动端（≤640）：紧凑内边距 + 双行竖排（收束句断行、分隔符隐藏） */
@@ -937,6 +952,46 @@ body.console-page .section {
 .sensor-card:hover {
   border-color: rgba(245, 184, 75, 0.45);
   background: rgba(255, 255, 255, 0.04);
+}
+
+.sensor-preview-button {
+  align-self: center;
+  justify-self: center;
+}
+
+.sensor-preview {
+  width: min(660px, calc(100% - 32px));
+  max-height: 80vh;
+  padding: 18px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.sensor-preview::backdrop { background: rgba(0, 0, 0, 0.64); }
+
+.sensor-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sensor-preview-head h2 {
+  margin: 0;
+  color: var(--amber-soft);
+  font-size: var(--fs-base);
+}
+
+.sensor-preview pre {
+  margin: 14px 0 0;
+  font: inherit;
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .sensor-overview {

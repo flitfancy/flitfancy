@@ -423,7 +423,11 @@ class ContentSyncTest(unittest.TestCase):
                      {"ok": True, "sync_revision": "7"}, {"ok": True, "sync_revision": None}):
             with self.subTest(body=body):
                 self.assertFalse(WorkerClient(config, FakeOpener(body)).post("/admin/essays", payload)[0])
-        client = WorkerClient(config, FakeOpener({"ok": True, "sync_revision": 7, "strength": "weak"}))
+        old = WorkerClient(config, FakeOpener({"ok": True, "sync_revision": 7, "strength": "weak"}))
+        self.assertFalse(old.post("/admin/observation-links", payload)[0])
+        client = WorkerClient(config, FakeOpener({
+            "ok": True, "sync_revision": 7, "strength": "weak", "content_verified": True,
+        }))
         self.assertEqual(client.post("/admin/essays", payload), (True, ""))
         self.assertEqual(client.post("/admin/observation-links", payload, expected_response={"strength": "weak"}), (True, ""))
         self.assertFalse(client.post("/admin/observation-links", payload, expected_response={"strength": "strong"})[0])

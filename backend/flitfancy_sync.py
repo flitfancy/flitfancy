@@ -8,10 +8,20 @@ import urllib.request
 
 
 MIN_WORKER_ADMIN_TOKEN_LENGTH = 32
+WORKER_REQUEST_BYTES = 64 * 1024
+_VERIFIED_CONTENT_ENDPOINTS = frozenset({
+    "/admin/memories", "/admin/anchors", "/admin/essays", "/admin/observations",
+    "/admin/observation-links",
+})
+
 WORKER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
+
+
+def encode_worker_payload(payload):
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
 class PublicContentSyncQueue:
@@ -98,7 +108,7 @@ class WorkerClient:
         try:
             request = urllib.request.Request(
                 url.rstrip("/") + endpoint,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                data=encode_worker_payload(payload),
                 method="POST",
                 headers={
                     "Content-Type": "application/json",
@@ -114,6 +124,9 @@ class WorkerClient:
                         or result["sync_revision"] != payload["sync_revision"]
                     ):
                         return False, "%s未确认当前同步版本，已保留待同步，请检查公网接口版本" % error_label
+                    if (endpoint in _VERIFIED_CONTENT_ENDPOINTS and "sync_revision" in payload
+                            and result.get("content_verified") is not True):
+                        return False, "%s尚未确认内容与操作，已保留待同步，请更新公网接口" % error_label
                     if expected_response and any(
                         result.get(key) != value for key, value in expected_response.items()
                     ):

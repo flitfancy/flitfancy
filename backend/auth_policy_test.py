@@ -73,7 +73,7 @@ def run():
         '/api/activity/summary', '/api/activity/export',
         '/api/notes', '/api/audio/status', '/api/audio/history', '/api/audio/recording?name=test.wav',
         '/api/openai/status', '/api/model-gateway/status', '/api/model-gateway/catalog', '/api/model-gateway/usage', '/api/model-gateway/conversations', '/api/consultations',
-        '/api/admin/session', '/api/admin/config', '/api/admin/essays', '/api/admin/observations', '/api/admin/observation-links',
+        '/api/admin/session', '/api/tianxin/turn', '/api/admin/config', '/api/admin/essays', '/api/admin/observations', '/api/admin/observation-links',
         '/api/visits', '/api/launcher', '/api/bridge/config', '/api/bridge/status', '/api/bridge/transfers?id=test',
     ]
     private_post = [
@@ -81,7 +81,7 @@ def run():
         '/api/essays', '/api/essays/featured', '/api/observations', '/api/observation-links', '/api/reflections',
         '/api/chat', '/api/dialogue/messages', '/api/openai/chat', '/api/openai/config', '/api/openai/cloudflare-token',
         '/api/model-gateway/chat', '/api/model-gateway/config', '/api/model-gateway/cloudflare-token', '/api/model-gateway/conversations', '/api/audio/control', '/api/dialogue/conversations', '/api/audio/play-file?filename=test.wav',
-        '/api/audio/firmware', '/api/sensors/firmware', '/api/admin/config', '/api/admin/logout', '/api/resources/prepare',
+        '/api/audio/music', '/api/audio/firmware', '/api/sensors/firmware', '/api/admin/config', '/api/admin/logout', '/api/resources/prepare',
         '/api/resources/upload?token=test', '/api/resources/update', '/api/resources/delete', '/api/resources/publish',
         '/api/launcher/save', '/api/launcher/delete', '/api/launcher/run', '/api/launcher/pick', '/api/launcher/resolve',
         '/api/bridge/config', '/api/bridge/test', '/api/bridge/directories', '/api/bridge/transfers', '/api/bridge/batches',
@@ -94,6 +94,10 @@ def run():
                     assert request(method, path, token, remote) == 401, (method, path, remote, token)
                 assert request(method, path, 'fixture-valid', remote) != 401, (method, path)
                 assert len(validations) == 1, ('authentication must run once per request', method, path, validations)
+
+    folder = {'action': 'folder', 'value': 'S:/music'}
+    assert request('POST', '/api/audio/music', 'fixture-valid', body=folder) == 299
+    assert request('POST', '/api/audio/music', 'fixture-valid', remote=True, body=folder) == 403
 
     local_public = ['/api/status', '/api/resources', '/api/sensors/latest', '/api/sensors/history',
                     '/api/memories', '/api/anchors', '/api/essays', '/api/essays/featured',

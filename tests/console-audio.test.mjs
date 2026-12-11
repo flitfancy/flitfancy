@@ -5,18 +5,27 @@ import vm from "node:vm";
 const source = fs.readFileSync(
   new URL("../docs/assets/console-audio.js", import.meta.url), "utf8"
 );
+const footerSource = fs.readFileSync(new URL("../docs/assets/footer-lyrics.js", import.meta.url), "utf8");
 const consoleSource = fs.readFileSync(
   new URL("../docs/assets/console.js", import.meta.url), "utf8"
 );
 const httpSource = fs.readFileSync(
   new URL("../backend/flitfancy_http.py", import.meta.url), "utf8"
 );
-const window = {};
+const window = { addEventListener() {} };
+const footer = { dataset: {}, active: false, toggleAttribute(_name, active) { this.active = active; },
+  getBoundingClientRect() { return { height: 62 }; } };
+const footerLine = { hidden: true, textContent: "", parentElement: footer };
+const document = {
+  hidden: false, createElement: () => ({ style: {} }), body: { style: { setProperty() {} } },
+  querySelector: selector => selector.includes('footer-lyrics') ? footerLine : {},
+};
 const revokedUrls = [];
 let nextUrl = 0;
 window.URL = { createObjectURL: () => 'blob:fixture-' + (++nextUrl), revokeObjectURL: url => revokedUrls.push(url) };
-vm.runInNewContext(source, { window, document: { hidden: false, createElement: () => ({ style: {} }) }, performance,
-  setTimeout, clearTimeout });
+const audioContext = vm.createContext({ window, document, performance, setTimeout, clearTimeout });
+vm.runInContext(footerSource, audioContext);
+vm.runInContext(source, audioContext);
 
 const audio = window.FlitFancyConsoleAudio;
 const spectrum = { active: true, step_ms: 50, frames: [Array(16).fill(20), Array(16).fill(80)] };
@@ -114,6 +123,24 @@ const view = audio.create({
 });
 view.render(idle);
 assert.equal(node('audio-wifi-status').textContent, '192.168.1.40 · -55 dBm');
+assert.equal(node('audio-decode-note').textContent, '本机解码 · 48 kHz / 16-bit / 单声道');
+const hiresFormat = { decoded_rate: 96000, decoded_format: 's32le', decoded_channels: 1 };
+view.render({ ...idle, playing: true, media_format: hiresFormat, metadata: hiresFormat });
+assert.equal(node('audio-decode-note').textContent, '本机解码 · 96 kHz / 32-bit / 单声道');
+assert.equal(node('audio-play-format').textContent, '实际输出 · 96 kHz / 32-bit / 单声道');
+const song = { ...idle, playing: true, output_phase: 'playing', play_position: 1,
+  lyrics: [{ time: 0, text: '第一句' }, { time: 2, text: '第二句' }] };
+view.render({ ...song, output_phase: 'decoding' });
+assert.equal(footer.active, false);
+view.render(song);
+assert.equal(footer.active, true);
+assert.equal(footerLine.textContent, '第一句');
+view.render({ ...song, play_position: 2, play_paused: true });
+assert.equal(footerLine.textContent, '第二句');
+view.render({ ...song, playing: false });
+assert.equal(footerLine.hidden, true);
+assert.equal(footerLine.textContent, '');
+assert.equal(footer.active, false);
 view.render({ ...idle, wifi_rssi: null });
 assert.equal(node('audio-wifi-status').textContent, '192.168.1.40');
 view.render({ ...idle, board_connected: false });

@@ -1,0 +1,88 @@
+@layer components {
+  .presence-music {
+    margin-top: 14px;
+  }
+
+  .presence-music-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .presence-music-controls + .presence-music-controls {
+    margin-top: 6px;
+  }
+
+  .presence-music-modes {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .presence-music-controls .btn {
+    padding-inline: 10px;
+    letter-spacing: normal;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 640px) {
+    .presence-music-controls { gap: 4px; }
+    .presence-music-modes { gap: 3px; }
+    .presence-music-controls .btn { padding-inline: 6px; }
+  }
+
+  .presence-music .btn:disabled,
+  .audio-play-actions [data-music="choose"]:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .presence-music-modes [aria-pressed="true"] {
+    background: rgba(245, 184, 75, 0.12);
+    border-color: rgba(245, 184, 75, 0.45);
+    color: var(--amber-soft);
+  }
+
+  .presence-music-folder:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .presence-music-folder input {
+    min-width: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--text);
+    font: inherit;
+  }
+
+  .presence-music-status {
+    color: var(--muted);
+    font-size: var(--fs-ui);
+    overflow-wrap: anywhere;
+  }
+
+  .presence-music-status:not(:empty) {
+    margin-top: 6px;
+  }
+
+  .presence-music + .audio-spectrum:not([data-active="true"]) {
+    flex-basis: 104px;
+    min-height: 104px;
+    height: 104px;
+  }
+
+  .presence-page .audio-play-actions {
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 640px) {
+    .presence-page .audio-play-actions { gap: 6px; }
+    .presence-page .audio-play-actions .btn { padding-inline: 8px; white-space: nowrap; }
+  }
+}

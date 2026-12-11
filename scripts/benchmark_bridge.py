@@ -37,7 +37,7 @@ def through_ui(service, paths, body):
     javascript = r'''
 import fs from 'node:fs'; import vm from 'node:vm'; import assert from 'node:assert/strict';
 const input=JSON.parse(process.argv[2]), window={};
-for(const name of ['bridge-files','bridge-hash','console-bridge']) vm.runInNewContext(fs.readFileSync('docs/assets/'+name+'.js','utf8'),{window,Blob,setTimeout});
+for(const name of ['bridge-files','bridge-hash','console-bridge']) vm.runInNewContext(fs.readFileSync('docs/assets/'+name+'.js','utf8'),{window,Blob,setTimeout,AbortController});
 const nodes=new Map(), get=name=>{
  if(!nodes.has(name))nodes.set(name,{hidden:false,value:'',textContent:'',disabled:false,files:[],listeners:{},click(){},addEventListener(n,f){this.listeners[n]=f;},fire(n,e={}){return this.listeners[n]?.(e);}});
  return nodes.get(name);

@@ -393,21 +393,31 @@ class ActivityService:
                     progress = self._get_meta(db, "progress:" + source, {})
                     progress.setdefault("floor", (today - timedelta(days=self.history_days)).isoformat())
                     pending = self._pending(db, source, progress["floor"], today)
+                # Resume after the last attempted day, even if the source could
+                # not return it. Every unarchived date gets a turn across restarts.
+                cursor = progress.get("backfill_cursor", "")
+                if cursor:
+                    pending = [day for day in pending if day < cursor] + [
+                        day for day in pending if day >= cursor
+                    ]
+                backfill = pending[:limit]
                 yesterday = (today - timedelta(days=1)).isoformat()
                 due_yesterday = now - progress.get("yesterday_checked_at", 0) >= 900
-                days = ([yesterday] if due_yesterday else []) + pending[:limit]
+                days = ([yesterday] if due_yesterday else []) + backfill
                 for day in dict.fromkeys(days):
                     if self._stop.is_set():
                         break
                     try:
                         previous, previous_freshness = self._read_day(date.fromisoformat(day), pair, now)
                         self._save_day(source, previous, previous_freshness, now)
+                    except Exception:
+                        # Keep failed dates pending for the next pass through the queue.
+                        state["message"] = "当前数据已更新；部分历史记录等待回填"
+                    finally:
                         if day == yesterday:
                             progress["yesterday_checked_at"] = now
-                    except Exception:
-                        # A capped or unavailable historical response leaves its
-                        # row/checkpoint untouched and is retried on a later tick.
-                        state["message"] = "当前数据已更新；部分历史记录等待回填"
+                if backfill and not self._stop.is_set():
+                    progress["backfill_cursor"] = backfill[-1]
                 with self._db() as db:
                     self._put_meta(db, "progress:" + source, progress)
                     self._put_meta(db, "state", state)

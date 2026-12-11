@@ -1,11 +1,11 @@
 """Public-content outbox: offline recovery and concurrent edits without real data."""
 import copy
-import importlib
 import json
 import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -70,26 +70,75 @@ class PublicConfigSyncTest(unittest.TestCase):
         self.assertNotIn('api_key', repr(self.sent))
         self.assertNotIn('chat_enabled', repr(self.sent))
 
+    def test_existing_config_read_failure_preserves_bytes(self):
+        import server
+        with tempfile.TemporaryDirectory(prefix='flitfancy-config-protect-') as tmp:
+            path = Path(tmp) / 'settings.json'
+            original = b'{"keep":"fixture"}\n'
+            path.write_bytes(original)
+            real_open = open
+
+            def fail_read(filename, mode='r', *args, **kwargs):
+                if os.fspath(filename) == str(path) and mode == 'r':
+                    raise PermissionError('fixture temporary read error')
+                return real_open(filename, mode, *args, **kwargs)
+
+            with patch.object(server, 'AI_CONFIG_PATH', str(path)):
+                # Even a previously cached valid config cannot authorize replacing unreadable data.
+                self.assertEqual(server._read_local_cfg(), {'keep': 'fixture'})
+                with patch('builtins.open', side_effect=fail_read):
+                    with self.assertRaises(OSError):
+                        server.ai_config_save({'new': True})
+                self.assertEqual(path.read_bytes(), original)
+                for invalid in (b'{', b'[]', b'null'):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(OSError):
+                        server.ai_config_save({'new': True})
+                    self.assertEqual(path.read_bytes(), invalid)
+
     def test_real_config_save_persists_retry_marker_with_content(self):
+        import server
         with tempfile.TemporaryDirectory(prefix='flitfancy-config-sync-') as tmp:
             path = Path(tmp) / 'settings.json'
-            with patch.dict(os.environ, {
-                'FLITFANCY_AI_CONFIG_PATH': str(path),
-                'FLITFANCY_DB_PATH': str(Path(tmp) / 'test.db'),
-                'FLITFANCY_SENSOR_RAW_DATA_DIR': str(Path(tmp) / 'sensors'),
-            }):
-                server = importlib.import_module('server')
+            with patch.object(server, 'AI_CONFIG_PATH', str(path)):
                 server.ai_config_save({'reflections':['fixture'], 'api_key':'private-fixture'})
                 saved = json.loads(path.read_text(encoding='utf-8'))
                 self.assertEqual(saved['reflections'], ['fixture'])
                 self.assertIn('reflections', saved['_public_content_sync']['items'])
-                server._public_content_sync.send = lambda *_args: (False, 'offline')
-                self.assertFalse(server.sync_pending_public_config()[0])
-                server._public_content_sync.send = lambda *_args: (True, '')
-                self.assertTrue(server.sync_pending_public_config()[0])
+                with patch.object(server._public_content_sync, 'send', lambda *_args: (False, 'offline')):
+                    self.assertFalse(server.sync_pending_public_config()[0])
+                with patch.object(server._public_content_sync, 'send', lambda *_args: (True, '')):
+                    self.assertTrue(server.sync_pending_public_config()[0])
                 saved = json.loads(path.read_text(encoding='utf-8'))
                 self.assertEqual(saved['_public_content_sync']['items'], {})
                 self.assertEqual(saved['api_key'], 'private-fixture')
+
+    def test_parallel_api_appends_keep_both_reflections(self):
+        import server
+        barrier = threading.Barrier(2)
+
+        class Handler(server.Handler):
+            def _json_body(self):
+                barrier.wait(timeout=5)
+                return {"content": self.text}
+
+            def _send(self, status, body):
+                self.result = status, body
+
+        def append(text):
+            handler = object.__new__(Handler)
+            handler.text = text
+            handler._api_reflection_create()
+            return handler.result[0]
+
+        with tempfile.TemporaryDirectory(prefix='flitfancy-reflection-race-') as tmp:
+            path = Path(tmp) / 'settings.json'
+            with patch.object(server, 'AI_CONFIG_PATH', str(path)), \
+                    patch.object(server._public_content_sync, 'send', lambda *_args: (False, 'offline')):
+                server.ai_config_save({'reflections': ['keep']})
+                with ThreadPoolExecutor(max_workers=2) as worker:
+                    self.assertEqual(list(worker.map(append, ('first', 'second'))), [201, 201])
+                self.assertEqual(set(json.loads(path.read_text())['reflections']), {'keep', 'first', 'second'})
 
 
 if __name__ == '__main__':

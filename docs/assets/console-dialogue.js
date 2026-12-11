@@ -201,7 +201,7 @@
       if (started) return;
       started = true;
       query('[data-role="dialogue-header"]').hidden = false;
-      query('[data-role="chat-title"]').textContent = "有求必应";
+      query('[data-role="chat-title"]').textContent = opts.title || "有求必应";
       log.replaceChildren();
       input.placeholder = "接着刚才的话聊…";
       input.maxLength = 2000;

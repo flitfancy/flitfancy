@@ -34,6 +34,7 @@ import {
   handleHistoryUpdate,
   handleSensorsLatest,
   handleSensorUpdate,
+  pruneSensorHistory,
 } from "./worker-sensors.js";
 import { handleTrack, handleVisits } from "./worker-visits.js";
 
@@ -60,6 +61,10 @@ export default {
 
     const response = await routeRequest(request, env, ctx, url);
     return withCors(response, request, policy);
+  },
+
+  async scheduled(controller, env) {
+    await pruneSensorHistory(env, controller.scheduledTime);
   },
 };
 

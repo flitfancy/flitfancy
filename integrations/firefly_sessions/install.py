@@ -57,21 +57,34 @@ def plan(ffv=FFV, source=VOICE_SOURCE, installed=VOICE_INSTALLED):
     existing = {p: p.read_bytes() for p in (ffv_main, source_main, installed_main)}
     if existing[source_main] != existing[installed_main]:
         raise RuntimeError('Voice source and installed plugin differ; inspect before changing either')
-    updated_ffv = patch_ffv(existing[ffv_main].decode('utf-8-sig')).encode('utf-8')
-    updated_voice = patch_voice(existing[source_main].decode('utf-8-sig')).encode('utf-8')
-    # Install imported modules before patching either application entry point.
-    changes = {ffv / 'ffv_dialogue_sessions.py': (HERE / 'ffv_dialogue_sessions.py').read_bytes(),
-               source / 'firefly_sessions.py': (HERE / 'firefly_sessions.py').read_bytes(),
-               installed / 'firefly_sessions.py': (HERE / 'firefly_sessions.py').read_bytes(),
-               source_main: updated_voice, installed_main: updated_voice, ffv_main: updated_ffv}
-    for path in changes:
-        if path.exists() and path not in existing:
-            raise RuntimeError('Extension already exists; inspect before replacing it')
-    return existing, changes
+    ffv_patched = b'from ffv_dialogue_sessions import DialogueSessions' in existing[ffv_main]
+    voice_patched = b'from .firefly_sessions import FireflySessions' in existing[source_main]
+    changes = {}
+    for path, already_patched in (
+        (ffv / 'ffv_dialogue_sessions.py', ffv_patched),
+        (source / 'firefly_sessions.py', voice_patched),
+        (installed / 'firefly_sessions.py', voice_patched),
+    ):
+        if path.exists():
+            if not already_patched:
+                raise RuntimeError('Extension exists without a matching entry point')
+            existing[path] = path.read_bytes()
+        updated = (HERE / path.name).read_bytes()
+        if existing.get(path) != updated:
+            changes[path] = updated
+    if not ffv_patched:
+        changes[ffv_main] = patch_ffv(existing[ffv_main].decode('utf-8-sig')).encode('utf-8')
+    if not voice_patched:
+        updated_voice = patch_voice(existing[source_main].decode('utf-8-sig')).encode('utf-8')
+        changes.update({source_main: updated_voice, installed_main: updated_voice})
+    return {path: existing[path] for path in changes if path in existing}, changes
 
 
 def install():
     original, changes = plan()
+    if not changes:
+        print('Bridge extension is already up to date.')
+        return
     backup = BACKUPS / ('firefly-sessions-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     backup.mkdir(parents=True)
     for index, (path, content) in enumerate(original.items()):

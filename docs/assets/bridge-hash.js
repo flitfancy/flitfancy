@@ -1,6 +1,8 @@
 /* Incremental SHA-256: bounded memory when checking large browser Files. */
 (function (global) {
   "use strict";
+  const chunk = 1024 * 1024;
+  const workerUrl = typeof document === "undefined" ? null : document.currentScript?.src;
   const K = new Uint32Array([
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -25,13 +27,22 @@
         const x = words[i-15], y = words[i-2];
         words[i] = words[i-16] + (rotate(x,7)^rotate(x,18)^(x>>>3)) + words[i-7] + (rotate(y,17)^rotate(y,19)^(y>>>10));
       }
-      let [a,b,c,d,e,f,g,h] = state;
+      // Each 64-byte block touches this state. Keep it in scalar variables.
+      let a = state[0], b = state[1], c = state[2], d = state[3];
+      let e = state[4], f = state[5], g = state[6], h = state[7];
       for (let i = 0; i < 64; i++) {
         const t1 = (h + (rotate(e,6)^rotate(e,11)^rotate(e,25)) + ((e&f)^(~e&g)) + K[i] + words[i]) | 0;
         const t2 = ((rotate(a,2)^rotate(a,13)^rotate(a,22)) + ((a&b)^(a&c)^(b&c))) | 0;
         h=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0;
       }
-      [a,b,c,d,e,f,g,h].forEach((value, i) => { state[i] += value; });
+      state[0] += a;
+      state[1] += b;
+      state[2] += c;
+      state[3] += d;
+      state[4] += e;
+      state[5] += f;
+      state[6] += g;
+      state[7] += h;
     }
     return {
       update(bytes) {
@@ -56,8 +67,8 @@
       },
     };
   }
-  async function fileHash(file, onProgress, cancelled) {
-    const hasher = createHasher(), chunk = 1024*1024;
+  async function hashSlices(file, onProgress, cancelled) {
+    const hasher = createHasher();
     for (let offset=0;offset<file.size;offset+=chunk) {
       if (cancelled()) throw new Error("已暂停文件准备");
       const bytes = new Uint8Array(await file.slice(offset,offset+chunk).arrayBuffer());
@@ -67,5 +78,62 @@
     }
     return hasher.hex();
   }
-  global.FlitFancyBridgeHash = { createHasher, fileHash };
-})(window);
+
+  function hashInWorker(file, onProgress, cancelled, signal) {
+    let worker;
+    try {
+      worker = new global.Worker(workerUrl);
+    } catch (_) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve, reject) => {
+      function finish(digest, error) {
+        signal?.removeEventListener("abort", abort);
+        worker.terminate();
+        if (error) reject(error);
+        else resolve(digest);
+      }
+      const abort = () => finish(null, new Error("已暂停文件准备"));
+      worker.onmessage = ({data}) => {
+        if (cancelled()) abort();
+        else if (data.error) finish(null, new Error(data.error));
+        else if (data.digest) finish(data.digest);
+        else onProgress(data.bytes);
+      };
+      worker.onerror = event => {
+        event.preventDefault();
+        finish(null);
+      };
+      worker.onmessageerror = () => finish(null);
+      if (cancelled()) { abort(); return; }
+      signal?.addEventListener("abort", abort, {once: true});
+      try {
+        worker.postMessage(file);
+      } catch (_) {
+        finish(null);
+      }
+    });
+  }
+
+  async function fileHash(file, onProgress, cancelled, signal) {
+    const isCancelled = () => signal?.aborted || cancelled();
+    if (workerUrl && typeof global.Worker === "function" && file.size >= 4 * chunk) {
+      const digest = await hashInWorker(file, onProgress, isCancelled, signal);
+      if (digest) return digest;
+    }
+    return hashSlices(file, onProgress, isCancelled);
+  }
+
+  if (typeof window === "undefined") {
+    global.onmessage = async ({data:file}) => {
+      try {
+        const digest = await hashSlices(file, bytes => global.postMessage({bytes}), () => false);
+        global.postMessage({digest});
+      } catch (error) {
+        global.postMessage({error: error?.message || "无法读取文件"});
+      }
+    };
+  } else {
+    global.FlitFancyBridgeHash = { createHasher, fileHash };
+  }
+})(typeof window === "undefined" ? self : window);

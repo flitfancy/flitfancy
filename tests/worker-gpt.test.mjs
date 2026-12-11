@@ -10,6 +10,7 @@ const values = new Map();
 const limiter = { limit: async () => ({ success: true }) };
 let daily = 0;
 let storedConfig = "";
+let writer = "";
 let providerStatus = 200;
 let providerThrows = "";
 let managerStatus = 200;
@@ -17,8 +18,14 @@ let cleanupDbFails = false;
 const env = { ADMIN_TOKEN: token, CF_SECRET_MANAGER_TOKEN: manager, AI_API_KEY: "old-deepseek-secret-fixture",
   GPT_RATE_LIMITER: limiter, TRACK_RATE_LIMITER: limiter,
   CONFIG: { get: async key => values.get(key) || null, put: async (key, value) => { values.set(key, value); } },
-  DB: { prepare(sql) { return {
-    run: async () => {
+  DB: { prepare(sql) {
+    const run = async args => {
+      if (sql.startsWith("DELETE FROM model_gateway_config_lease") && writer === args[0]) writer = "";
+      if (sql.includes("INSERT INTO model_gateway_config(id, data)")) {
+        if (writer !== args[1]) return {meta: {changes: 0}};
+        storedConfig = args[0];
+        return {meta: {changes: 1}};
+      }
       if (sql.includes("json_remove")) {
         if (cleanupDbFails) throw new Error("fixture D1 failure");
         const data = JSON.parse(storedConfig);
@@ -28,13 +35,23 @@ const env = { ADMIN_TOKEN: token, CF_SECRET_MANAGER_TOKEN: manager, AI_API_KEY: 
         return {meta: {changes: 1}};
       }
       return {};
-    },
-    first: async () => storedConfig ? { data: storedConfig } : null,
-    bind(...args) { return {
-      first: async () => daily < args[1] ? { requests: ++daily } : null,
-      run: async () => { if (sql.includes("INSERT INTO model_gateway_config")) storedConfig = args[0]; return {}; },
-    }; },
-  }; } },
+    };
+    return {
+      run: () => run([]),
+      first: async () => storedConfig ? { data: storedConfig } : null,
+      bind(...args) { return {
+        first: async () => {
+          if (sql.includes("INSERT INTO model_gateway_config_lease")) {
+            if (writer) return null;
+            writer = args[0];
+            return {owner: writer};
+          }
+          return daily < args[1] ? { requests: ++daily } : null;
+        },
+        run: () => run(args),
+      }; },
+    };
+  } },
 };
 const originalFetch = globalThis.fetch;
 const calls = [];

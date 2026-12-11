@@ -7,11 +7,23 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 
+def _instance_id(value):
+    if value in (None, ''):
+        return ''
+    try:
+        if str(uuid.UUID(value)) == value:
+            return value
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise HTTPException(400, '会话桥实例编号无效')
+
+
 class DialogueSessions:
     def __init__(self, app, events, dialogue, cache, requests, read_json):
         self.events, self.dialogue, self.cache, self.requests = events, dialogue, cache, requests
         self.catalog = {'ready': False, 'current_id': '', 'conversations': [], 'updated_at': 0}
         self.controls = OrderedDict()
+        self.catalog_instance = ''
 
         @app.post('/v1/dialogue/conversations/catalog')
         async def catalog(request: Request):
@@ -26,7 +38,9 @@ class DialogueSessions:
                         or not isinstance(row.get('title'), str) or len(row['title']) > 120):
                     raise HTTPException(400, '会话目录无效')
                 clean.append({'id': row['id'], 'title': row['title']})
+            self.catalog_instance = _instance_id(data.get('instance_id'))
             self.catalog.update(ready=True, current_id=current, conversations=clean, updated_at=time.time())
+            self.expire()
             return {'ok': True}
 
         @app.post('/v1/dialogue/conversations')
@@ -70,7 +84,7 @@ class DialogueSessions:
             item = self.controls.get(data.get('request_id'))
             if not item or item['phase'] != 'queued':
                 return {'run': False}
-            item['phase'] = 'running'
+            item.update(phase='running', claimed_at=time.time(), claimed_by=_instance_id(data.get('instance_id')))
             return {'run': True, 'action': item['action'], 'conversation_id': item['conversation_id'], 'time': item['time']}
 
         @app.post('/v1/dialogue/conversations/result')
@@ -94,8 +108,18 @@ class DialogueSessions:
         for item in self.controls.values():
             if item['phase'] == 'queued' and now - item['time'] > 60:
                 item.update(phase='error', error='会话请求未执行；请检查 AstrBot 连接')
-            elif item['phase'] == 'running' and now - item['time'] > 120:
-                item.update(phase='uncertain', error='操作结果暂不确定，请核对会话；没有自动重试')
+            elif item['phase'] == 'running' and now - item['claimed_at'] > 120:
+                item.update(phase='uncertain', error='操作结果暂不确定，请核对会话')
+            if item['phase'] == 'uncertain':
+                current = self.catalog['current_id']
+                fresh_snapshot = now - 30 <= self.cache.get('updated_at', 0) and self.cache.get('ready')
+                if (item['claimed_by'] and self.catalog_instance and self.catalog_instance != item['claimed_by']
+                        and now - 30 <= self.catalog['updated_at'] and fresh_snapshot
+                        and self.cache['updated_at'] > item['claimed_at']
+                        and current and current == self.cache.get('conversation_id')):
+                    # Only release the old claim. The replacement never re-executes it.
+                    item.update(phase='error', current_id=current,
+                                error='AstrBot 已重新连接并同步当前会话。请在会话列表核对上次切换的结果。')
 
     def busy(self):
         self.expire()
@@ -104,4 +128,5 @@ class DialogueSessions:
     def snapshot(self):
         self.expire()
         return {**self.catalog, 'connected': time.time() - self.catalog['updated_at'] < 30,
-                'controls': list(self.controls.values())[-8:]}
+                'controls': [{key: value for key, value in item.items() if key not in ('claimed_at', 'claimed_by')}
+                             for item in list(self.controls.values())[-8:]]}

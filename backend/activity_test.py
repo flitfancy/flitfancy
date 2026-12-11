@@ -98,6 +98,24 @@ def test_intervals():
     assert row["active_seconds"] == 50
 
 
+def test_backfill_rotates_past_failing_days_across_restart():
+    class RepeatedFailure(FakeSource):
+        def get_events(self, bucket_id, *, start=None, **options):
+            if start and start.timestamp() in (MIDNIGHT - 86400, MIDNIGHT - 2 * 86400):
+                raise ActivityError("fixture daily cap", 503)
+            return super().get_events(bucket_id, start=start, **options)
+
+    with tempfile.TemporaryDirectory(prefix="flitfancy-activity-retry-") as directory:
+        path = Path(directory) / "site.sqlite"
+        source = RepeatedFailure()
+        service = ActivityService(path, client=source, clock=lambda: NOW, history_days=3)
+        service.sync_once()
+        restarted = ActivityService(path, client=source, clock=lambda: NOW + 60, history_days=3)
+        status = restarted.sync_once()
+        assert status["daily"][-4]["status"] == "no_data", status["daily"]
+        assert status["archive"]["backfill_pending_days"] == 2
+
+
 def test_archive():
     with tempfile.TemporaryDirectory(prefix="flitfancy-activity-") as directory:
         path = Path(directory) / "site.sqlite"
@@ -320,6 +338,7 @@ def test_http_bounds():
 def run():
     test_intervals()
     test_archive()
+    test_backfill_rotates_past_failing_days_across_restart()
     test_source_selection_and_partial()
     test_nonblocking_reads_and_lifecycle()
     test_summary_snapshot()

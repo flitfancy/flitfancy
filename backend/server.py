@@ -13,15 +13,19 @@
 
 import getpass
 import json
+import math
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 from datetime import datetime
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 from flitfancy_auth import AdminAuth, MIN_NEW_PASSWORD_LENGTH
 from flitfancy_launcher import LauncherService
@@ -31,6 +35,7 @@ from flitfancy_bridge import BridgeService
 from flitfancy_activity import ActivityService
 from flitfancy_core import (
     CST,
+    LocalConfigError,
     base_url_for_model,
     cfg_bool,
     normalize_protocol_name,
@@ -38,13 +43,15 @@ from flitfancy_core import (
     now_iso,
 )
 from flitfancy_http import HttpDependencies, create_handler
+from flitfancy_flitime import FlitimeService
 from flitfancy_model_history import ModelHistoryService
-from flitfancy_openai import ask_openai
+from flitfancy_openai import ask_openai, configured_settings
 from flitfancy_consultations import ConsultationStore
 from flitfancy_collectors import CollectorService
 from flitfancy_observations import ObservationService, decode_tags
 from flitfancy_essays import EssayService
 from flitfancy_resources import ResourceService
+from flitfancy_tianxin import TianxinTurns
 from flitfancy_sensors import (
     SENSOR_CSV_FIELDS,
     public_environment_rows,
@@ -53,7 +60,10 @@ from flitfancy_sensors import (
     sensor_row_public,
 )
 from flitfancy_storage import SQLiteStore
-from flitfancy_sync import LatestSensorSyncQueue, PublicContentSyncQueue, WorkerClient
+from flitfancy_sync import (
+    LatestSensorSyncQueue, PublicContentSyncQueue, WORKER_REQUEST_BYTES,
+    WorkerClient, encode_worker_payload,
+)
 
 
 def _env_int(name, default, minimum=0):
@@ -111,33 +121,62 @@ def compute_history_buckets(hours, channel=None):
 def sync_public_history(hours=26):
     """把最近 N 小时的分桶历史幂等同步到 Worker（历史上云）。
     返回 (是否成功, 提示)。失败不影响本地。"""
-    rows = public_environment_rows(compute_history_buckets(hours))
+    rows = [
+        {key: None if isinstance(value, float) and not math.isfinite(value) else value
+         for key, value in row.items()}
+        for row in public_environment_rows(compute_history_buckets(hours))
+        # Ignore malformed legacy channels so they cannot block valid history.
+        if re.fullmatch(r"CH[0-9]+", row.get("channel") or "")
+    ]
     if not rows:
         return True, "暂无数据"
-    ok, note = worker_post(
-        "/admin/sensors-history", {"rows": rows}, 15, "公网历史接口"
-    )
-    return ok, note
+    envelope_size = len(encode_worker_payload({"rows": []}))
+    batch = []
+    batch_size = envelope_size
+    for row in rows:
+        row_size = len(encode_worker_payload(row))
+        if row_size + envelope_size > WORKER_REQUEST_BYTES:
+            return False, "单条公网传感器历史超过接口上限"
+        separator = 2 if batch else 0  # json.dumps separates rows with ", ".
+        if len(batch) >= 40 or batch_size + row_size + separator > WORKER_REQUEST_BYTES:
+            ok, note = worker_post("/admin/sensors-history", {"rows": batch}, 15, "公网历史接口")
+            if not ok:
+                return ok, note
+            batch = []
+            batch_size = envelope_size
+            separator = 0
+        batch.append(row)
+        batch_size += row_size + separator
+    return worker_post("/admin/sensors-history", {"rows": batch}, 15, "公网历史接口")
 
 
 def _history_sync_loop():
     """每 5 分钟把分桶历史同步到 Worker；断网只记日志不重试风暴。"""
     time.sleep(15)   # 启动后先同步一次
     while True:
-        ok, note = sync_public_history()
-        if not ok:
-            print("[%s] 公网历史同步暂不可用: %s" % (now_iso(), note))
-        sync_pending_anchors()
-        sync_pending_memories()
-        sync_pending_essays()
-        sync_pending_observations()
-        sync_pending_observation_links()
-        try:
-            sync_pending_public_config()
-        except Exception:
-            # A local config I/O failure must not terminate the other sync jobs.
-            print("[%s] 公开内容配置补传暂不可用，将稍后重试" % now_iso())
+        _run_public_sync_round()
         time.sleep(300)
+
+
+def _run_public_sync_round():
+    jobs = (
+        ("传感器历史", sync_public_history),
+        ("锚点", sync_pending_anchors),
+        ("日记", sync_pending_memories),
+        ("短文", sync_pending_essays),
+        ("见闻", sync_pending_observations),
+        ("星弦", sync_pending_observation_links),
+        ("内容配置", sync_pending_public_config),
+    )
+    for name, sync in jobs:
+        try:
+            status, note = sync()
+        except Exception:
+            # Treat a failed job as pending and continue through the other queues.
+            print("[%s] 公网%s同步中断，下轮重试" % (now_iso(), name))
+        else:
+            if status is False or (type(status) is int and note):
+                print("[%s] 公网%s同步暂未完成: %s" % (now_iso(), name, note))
 
 
 MEMORIES_SELECT = (
@@ -260,21 +299,26 @@ def protocol_name():
 _local_cfg_cache = {"path": "", "mtime": 0.0, "data": {}}
 
 
-def _read_local_cfg():
-    """读取本地 ai_local.json（密钥/管理配置，不推送）。
-    mtime 缓存：文件没变就不再读盘（聊天/心跳/同步的高频调用点）。"""
-    if not os.path.isfile(AI_CONFIG_PATH):
-        return {}
+def _read_local_cfg(*, for_write=False):
+    """Reads may fall back to defaults. A write must read an existing file successfully."""
     try:
-        mtime = os.path.getmtime(AI_CONFIG_PATH)
-        if (_local_cfg_cache["path"] == AI_CONFIG_PATH
-                and _local_cfg_cache["mtime"] == mtime):
-            return _local_cfg_cache["data"]
+        if not for_write:
+            mtime = os.path.getmtime(AI_CONFIG_PATH)
+            if (_local_cfg_cache["path"] == AI_CONFIG_PATH
+                    and _local_cfg_cache["mtime"] == mtime):
+                return _local_cfg_cache["data"]
         with open(AI_CONFIG_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-        _local_cfg_cache.update({"path": AI_CONFIG_PATH, "mtime": mtime, "data": data})
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("local configuration must be a JSON object")
+        if not for_write:
+            _local_cfg_cache.update({"path": AI_CONFIG_PATH, "mtime": mtime, "data": data})
         return data
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if for_write:
+            raise LocalConfigError("现有配置读取失败，已保留原文件") from None
         return {}
 
 
@@ -296,23 +340,31 @@ def ai_config():
 
 
 def ai_config_save(updates):
-    """把更新写回 ai_local.json（保留已有字段）。"""
+    """Merge updates, or derive them from the latest configuration under the same lock."""
     with _config_lock:
-        cfg = dict(_read_local_cfg())
-        # Save the content and its retry marker together, including across a crash.
+        cfg = _read_local_cfg(for_write=True)
+        if callable(updates):
+            updates = updates(cfg)
+        # Save the content and its retry marker together.
         PublicContentSyncQueue.record_changes(cfg, updates, time.time_ns() // 1000)
         cfg.update(updates)
-        tmp_path = AI_CONFIG_PATH + ".tmp"
+        tmp_path = None
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            parent = os.path.dirname(os.path.abspath(AI_CONFIG_PATH))
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent,
+                                             prefix=".flitfancy-config-", delete=False) as f:
+                tmp_path = f.name
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, AI_CONFIG_PATH)
             _local_cfg_cache.update({"path": "", "mtime": 0.0, "data": {}})
+        except OSError:
+            raise LocalConfigError("配置保存失败，已保留原文件") from None
         finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
         return cfg
 
 
@@ -339,11 +391,16 @@ def sync_public_config(updates):
         results.append(worker_post("/admin/toggle", {"chat_enabled": updates["chat_enabled"]}, 8, "公网配置接口"))
     content_keys = [key for key in PublicContentSyncQueue.KEYS if key in updates]
     if content_keys:
-        results.append(_public_content_sync.flush(content_keys))
+        try:
+            results.append(_public_content_sync.flush(content_keys))
+        except LocalConfigError:
+            results.append((False, "本机配置暂不可用，已保留待同步记录"))
     return all(ok for ok, _ in results), next((note for ok, note in results if not ok), "")
 
 
-_public_content_sync = PublicContentSyncQueue(_read_local_cfg, ai_config_save, _config_lock, worker_post)
+_public_content_sync = PublicContentSyncQueue(
+    lambda: _read_local_cfg(for_write=True), ai_config_save, _config_lock, worker_post,
+)
 
 
 def sync_pending_public_config():
@@ -615,11 +672,18 @@ _activity_service = ActivityService(
     enabled=os.environ.get('FLITFANCY_ACTIVITYWATCH_ENABLED', '1').lower() not in ('0', 'false', 'no'),
 )
 
+_flitime_service = FlitimeService(_read_local_cfg, ai_config_save,
+                                  os.path.join(os.path.dirname(DB_PATH), "flitime", "oracle.sqlite3"))
 Handler = create_handler(HttpDependencies(
+    tianxin_turns=TianxinTurns(os.environ.get("FLITFANCY_TIANXIN_DB_PATH") or (
+        Path.home() / ".astrbot" / "data" / "plugin_data" / "astrbot_plugin_firefly_persona" / "core.sqlite3"
+    )),
     consultation_service=ConsultationStore(),
-    model_history_service=ModelHistoryService(db, _read_local_cfg, ask_openai),
+    model_history_service=ModelHistoryService(db, _read_local_cfg, ask_openai,
+        read_gateway=configured_settings),
     collector_service=CollectorService(db, ingest_json, os.path.join(SENSOR_RAW_DATA_DIR, "collectors")),
     sensor_device_service=SensorDeviceService(),
+    flitime_service=_flitime_service,
     audio_service=_audio_service,
     activity_service=_activity_service,
     launcher_service=LauncherService(os.path.join(os.path.dirname(DB_PATH), "launcher")),
@@ -726,6 +790,9 @@ def main():
         target=_history_sync_loop, name="history-public-sync", daemon=True
     ).start()
     server = FlitFancyServer((HOST, PORT), Handler)
+    weather_stop = threading.Event()
+    threading.Thread(target=_flitime_service.run_weather_sync, args=(weather_stop,),
+                     name="flitime-weather-sync", daemon=True).start()
     _activity_service.start()
     print("flitfancy 控制台服务已启动: http://localhost:%d/" % PORT)
     print("前端目录: %s" % SITE_ROOT)
@@ -737,6 +804,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        weather_stop.set()
         _activity_service.close()
         server.server_close()
 

@@ -17,7 +17,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -66,16 +65,24 @@ class ResourceService:
         try:
             with open(self.manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
+            if not isinstance(data, list) or any(not isinstance(entry, dict) for entry in data):
+                raise ValueError("resource manifest must contain a list of cards")
+            return data
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError):
+            raise OSError("资源清单读取失败，已保留原文件") from None
 
     def _save_manifest(self, entries):
         os.makedirs(self.resources_root, exist_ok=True)
         tmp = self.manifest_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(entries, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.manifest_path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(entries, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.manifest_path)
+        finally:
+            if os.path.exists(tmp):
+                self._remove_temporary(tmp)
 
     def list_resources(self):
         with self._lock:
@@ -143,6 +150,11 @@ class ResourceService:
 
         with self._lock:
             entries = self.load_manifest()
+            now = time.time()
+            for key, slot in list(self._pending.items()):
+                if not slot["receiving"] and slot["expires"] < now:
+                    self._discard_pending(key)
+            new_card = not res_id
             if res_id:
                 card = next((e for e in entries if e.get("id") == res_id), None)
                 if card is None:
@@ -152,16 +164,14 @@ class ResourceService:
             else:
                 if not title and not filename:
                     raise ValueError("新建资源至少需要标题或文件")
-                slug = _slugify(title)
-                if slug:
-                    base = "res-" + slug
-                    res_id = base
-                    n = 2
-                    while any(e.get("id") == res_id for e in entries):
-                        res_id = base + "-" + str(n)
-                        n += 1
-                else:
-                    res_id = "res-" + time.strftime("%Y%m%d-%H%M%S")
+                base = "res-" + (_slugify(title) or time.strftime("%Y%m%d-%H%M%S"))
+                occupied = {entry.get("id") for entry in entries}
+                occupied.update(slot["meta"]["id"] for slot in self._pending.values())
+                res_id = base
+                n = 2
+                while res_id in occupied:
+                    res_id = base + "-" + str(n)
+                    n += 1
                 if not title:
                     title = filename or ("资源 " + res_id)
             token = secrets.token_urlsafe(24)
@@ -174,76 +184,91 @@ class ResourceService:
                 "meta": {"id": res_id, "group": group, "title": title,
                          "desc": desc, "details": details, "label": label,
                          "note": note, "filename": filename, "size": size},
-                "tmp": tmp, "expires": time.time() + TOKEN_TTL_SECONDS,
+                "tmp": tmp, "expires": now + TOKEN_TTL_SECONDS,
+                "new_card": new_card, "receiving": False,
             }
-            for k in [k for k, v in self._pending.items() if v["expires"] < time.time()]:
-                self.discard_pending(k)
             return {"token": token, "id": res_id, "group": group, "title": title}
 
     def upload_target(self, token):
-        """返回一次性令牌对应的临时文件路径；纯文字版本返回 None。"""
-        slot = self._pending.get(str(token or ""))
-        if not slot or slot["expires"] < time.time():
-            raise ValueError("上传令牌无效或已过期")
-        return slot["tmp"] or None, slot["meta"]
+        """Reserve the upload until the HTTP request finalizes it or releases it for retry."""
+        with self._lock:
+            slot = self._pending.get(token)
+            if not slot or slot["expires"] < time.time():
+                raise ValueError("上传令牌无效或已过期")
+            if slot["receiving"]:
+                raise ValueError("这个资源正在上传")
+            slot["receiving"] = True
+            return slot["tmp"] or None, slot["meta"]
+
+    def release_upload(self, token):
+        with self._lock:
+            slot = self._pending.get(token)
+            if slot:
+                slot["receiving"] = False
 
     def finalize_upload(self, token):
-        slot = self._pending.pop(str(token or ""), None)
-        if not slot:
-            raise ValueError("上传令牌无效或已过期")
-        meta = slot["meta"]
-        res_id = meta["id"]
-        tmp = slot["tmp"]
-        stamp = time.strftime("%Y%m%d-%H%M%S")
         with self._lock:
+            slot = self._pending.get(token)
+            if not slot or (not slot["receiving"] and slot["expires"] < time.time()):
+                raise ValueError("上传令牌无效或已过期")
+            meta, tmp = slot["meta"], slot["tmp"]
+            if tmp and os.path.getsize(tmp) != meta["size"]:
+                raise ValueError("上传文件长度与准备上传时声明的长度不一致")
+            res_id = meta["id"]
             entries = self.load_manifest()
-            card = next((e for e in entries if e.get("id") == res_id), None)
-            if card is None:
-                # 新建卡片在 begin_upload 只登记了令牌、未持久化；
-                # 这里按 pending 元数据补建，保证两段式上传对新建资源可用。
+            card = next((entry for entry in entries if entry.get("id") == res_id), None)
+            if slot["new_card"]:
+                if card is not None:
+                    raise ValueError("资源 ID 已被使用，请重新准备上传")
                 card = {"id": res_id, "group": meta["group"], "title": meta["title"],
                         "desc": "", "details": "", "versions": []}
                 entries.insert(0, card)
+            elif card is None:
+                raise ValueError("要追加版本的资源已不存在")
             version = {"date": self._now_iso(), "label": meta["label"],
                        "note": meta["note"], "file": None, "sha256": None,
                        "size": 0}
-            if tmp and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
-                os.makedirs(os.path.join(self.files_root, res_id), exist_ok=True)
-                rel = FILES_DIR + "/" + res_id + "/" + stamp + "-" + meta["filename"]
-                dst = os.path.join(self.resources_root, rel.replace("/", os.sep))
-                shutil.move(tmp, dst)
-                h = hashlib.sha256()
-                with open(dst, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        h.update(chunk)
-                version["file"] = rel
-                version["sha256"] = h.hexdigest()
-                version["size"] = os.path.getsize(dst)
-            else:
-                # 纯文字更新（无文件）：清理可能残留的空临时文件
-                if tmp:
-                    try:
-                        os.remove(tmp)
-                    except OSError:
-                        pass
-            card.setdefault("versions", []).insert(0, version)
-            if meta["desc"]:
-                card["desc"] = meta["desc"]
-            if meta["details"]:
-                card["details"] = meta["details"]
-            self._save_manifest(entries)
-        entry = dict(card)
-        entry["latest"] = version
-        return entry
-
-    def discard_pending(self, token):
-        """丢弃一次性上传令牌并清理其临时文件（传输不完整/取消时用）。"""
-        slot = self._pending.pop(token, None)
-        if slot and slot.get("tmp"):
+            destination = None
             try:
-                os.remove(slot["tmp"])
-            except OSError:
-                pass
+                if tmp:
+                    folder = os.path.join(self.files_root, res_id)
+                    os.makedirs(folder, exist_ok=True)
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    digest = hashlib.sha256()
+                    # Exclusive creation also protects files left by a previous save attempt.
+                    with open(tmp, "rb") as source, tempfile.NamedTemporaryFile(
+                        dir=folder, prefix=stamp + "-", suffix="-" + meta["filename"],
+                        delete=False,
+                    ) as output:
+                        destination = output.name
+                        for chunk in iter(lambda: source.read(1 << 20), b""):
+                            output.write(chunk)
+                            digest.update(chunk)
+                    version.update(file=f"{FILES_DIR}/{res_id}/{os.path.basename(destination)}",
+                                   sha256=digest.hexdigest(), size=meta["size"])
+                card.setdefault("versions", []).insert(0, version)
+                for field in ("desc", "details"):
+                    if meta[field]:
+                        card[field] = meta[field]
+                self._save_manifest(entries)
+            except Exception:
+                if destination is not None:
+                    self._remove_temporary(destination)
+                raise
+            self._discard_pending(token)
+            return dict(card, latest=version)
+
+    @staticmethod
+    def _remove_temporary(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _discard_pending(self, token):
+        slot = self._pending.pop(token)
+        if slot["tmp"]:
+            self._remove_temporary(slot["tmp"])
 
     def delete_card(self, res_id):
         with self._lock:

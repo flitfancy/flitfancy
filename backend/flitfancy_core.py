@@ -6,6 +6,11 @@ from datetime import datetime, timedelta, timezone
 
 CST = timezone(timedelta(hours=8))
 
+
+class LocalConfigError(OSError):
+    """The existing local configuration could not be safely read or written."""
+
+
 MODEL_BASE_URLS = {
     "deepseek-chat": "https://api.deepseek.com",
     "deepseek-reasoner": "https://api.deepseek.com",

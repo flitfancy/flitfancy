@@ -11,15 +11,23 @@ http://console.flitfancy.com {
 }
 
 https://console.flitfancy.com {
-	bind 127.0.0.1
+	bind 127.0.0.1 {$FLITFANCY_GATEWAY_LAN_IP:127.0.0.1}
 	tls {
 		issuer acme {
 			dir https://acme-v02.api.letsencrypt.org/directory
 			disable_tlsalpn_challenge
 		}
 	}
+	@outside not remote_ip 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+	respond @outside 403
+	reverse_proxy /ascrn-update/* 127.0.0.1:8742
 	reverse_proxy 127.0.0.1:2671 {
 		# Only the real Cloudflare tunnel may supply its client-IP header.
 		header_up -CF-Connecting-IP
+		header_up -CF-Ray
+		header_up X-FlitFancy-Direct-IP {http.request.remote.host}
+		transport http {
+			local_address 127.0.0.2
+		}
 	}
 }

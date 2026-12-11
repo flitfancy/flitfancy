@@ -7,11 +7,12 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='24' fill='%23f5b84b' opacity='0.22'/%3E%3Ccircle cx='32' cy='32' r='12' fill='%23f5b84b'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23ffe9c4'/%3E%3C/svg%3E">
   <title>存在 — 云萤 · FlitFancy</title>
   <meta name="description" content="小流萤的存在：感知周围，侧耳倾听，与你对话。">
-  <link rel="stylesheet" href="assets/style.css?v=1.32.0">
-  <link rel="stylesheet" href="assets/console-model-experience.css?v=1.32.0">
-  <link rel="stylesheet" href="assets/console-activity.css?v=1.32.0">
-  <link rel="stylesheet" href="assets/console-bridge.css?v=1.32.0">
-  <script src="assets/track.js?v=1.32.0" defer></script>
+  <link rel="stylesheet" href="assets/style.css?v=1.37.3">
+  <link rel="stylesheet" href="assets/console-model-experience.css?v=1.37.3">
+  <link rel="stylesheet" href="assets/console-activity.css?v=1.37.3">
+  <link rel="stylesheet" href="assets/console-bridge.css?v=1.37.3">
+  <link rel="stylesheet" href="assets/presence-music.css?v=1.37.3">
+  <script src="assets/track.js?v=1.37.3" defer></script>
 </head>
 <body class="console-page presence-page">
   <canvas id="sky" aria-hidden="true"></canvas>
@@ -22,6 +23,7 @@
       <a href="index.html" class="grad-clip grad-cool">首页</a>
       <a href="journal.html" class="grad-clip grad-cool">旅途</a>
       <a href="presence.html" class="active grad-clip grad-cool">存在</a>
+      <a href="tianxin.html" class="grad-clip grad-cool">天心</a>
       <a href="console.html" class="grad-clip grad-cool">控制台</a>
       <a href="about.html" class="grad-clip grad-cool">关于</a>
       <a href="resources.html" class="grad-clip grad-cool">资源</a>
@@ -79,16 +81,150 @@
           <progress class="sensor-ota-progress" data-role="sensor-ota-progress" aria-label="固件上传进度" max="100" value="0" hidden></progress>
         </div>
         <div class="sensor-grid" data-role="sensor-grid"></div>
+        <dialog class="sensor-preview" id="sensor-preview" data-role="sensor-preview" aria-labelledby="sensor-preview-title">
+          <div class="sensor-preview-head">
+            <h2 id="sensor-preview-title">聊天数据预览</h2>
+            <form method="dialog"><button class="btn btn-ghost" autofocus>关闭</button></form>
+          </div>
+          <pre data-role="sensor-preview-text" aria-live="polite"></pre>
+        </dialog>
       </div>
 
-      <section class="console-panel" id="flitime-panel" aria-labelledby="flitime-title">
-        <h2 id="flitime-title">Flitime</h2>
-        <p class="hint">与设备连接同一 Wi-Fi，输入传感器数据视图底部的 IP 地址，打开设备后可进行固件升级。</p>
-        <form data-flitime="form" class="bridge-actions flitime-actions">
-          <label class="bridge-path">设备 IP<input data-flitime="ip" type="text" inputmode="decimal" placeholder="192.168.x.x" autocomplete="off" spellcheck="false"></label>
-          <button type="submit" class="btn">打开设备</button>
-        </form>
-        <p class="hint" data-flitime="message" role="status"></p>
+      <section class="console-panel flitime-panel" id="flitime-panel" aria-labelledby="flitime-title">
+        <div class="audio-head flitime-head">
+          <h2 id="flitime-title">Flitime</h2>
+          <div class="audio-connection">
+            <button type="button" class="btn btn-ghost flitime-link" data-flitime="connection"
+              aria-controls="flitime-connection-settings" aria-expanded="false" title="连接设置" hidden>待连接</button>
+            <span class="audio-link-state" data-flitime="signal" hidden></span>
+            <span class="audio-link-state" data-flitime="version" hidden></span>
+            <button type="button" class="btn btn-ghost" data-role="console-login">登录管理</button>
+            <button type="button" class="btn btn-ghost" data-role="flitime-ota-toggle"
+              aria-controls="flitime-ota-panel" aria-expanded="false" hidden>固件升级</button>
+          </div>
+        </div>
+        <div class="flitime-settings" id="flitime-connection-settings" data-flitime="settings" hidden>
+          <form data-flitime="form" class="bridge-actions flitime-actions">
+            <label class="bridge-path">设备 IP<input data-flitime="ip" type="text" inputmode="decimal" placeholder="Flitime 屏幕上的 IP" autocomplete="off" spellcheck="false" maxlength="15"></label>
+            <button type="submit" class="btn" data-flitime="connect">保存地址</button>
+          </form>
+          <p class="bridge-message" data-flitime="message" role="status"></p>
+        </div>
+
+        <div class="audio-ota" data-role="flitime-ota-panel" id="flitime-ota-panel" hidden>
+          <div class="audio-ota-head">
+            <span class="audio-ota-title">FLITIME</span>
+            <span class="audio-ota-version" data-role="flitime-ota-version">版本未获取</span>
+          </div>
+          <div class="audio-ota-file-row">
+            <input type="file" accept=".bin" data-role="flitime-ota-file" aria-label="选择 Flitime 应用固件" hidden>
+            <span class="audio-ota-format" aria-hidden="true">.bin</span>
+            <span class="audio-ota-name" data-role="flitime-ota-name">选择 Flitime 应用固件</span>
+            <button type="button" class="btn btn-ghost" data-role="flitime-ota-select">选择固件</button>
+          </div>
+          <div class="audio-ota-footer">
+            <div class="audio-ota-notes">
+              <p class="audio-ota-status" data-role="flitime-ota-status" role="status"></p>
+              <p class="audio-ota-hint">升级期间请保持供电</p>
+            </div>
+            <button type="button" class="btn" data-role="flitime-ota-start" disabled>开始升级</button>
+          </div>
+          <progress class="sensor-ota-progress" data-role="flitime-ota-progress" aria-label="Flitime 固件传输进度" max="100" value="0" hidden></progress>
+        </div>
+
+        <div class="flitime-modules" data-flitime="modules" hidden>
+          <section class="flitime-module flitime-clock" aria-labelledby="flitime-time-title">
+            <div class="flitime-module-head">
+              <h3 id="flitime-time-title">时间</h3>
+            </div>
+            <dl class="flitime-readings">
+              <div><dt>本机</dt><dd><time data-flitime="host-clock">—</time></dd></div>
+              <div><dt>Flitime</dt><dd><time data-flitime="device-clock">—</time></dd></div>
+              <div><dt data-flitime="panel-source">面板时钟</dt><dd><time data-flitime="panel-clock">—</time></dd></div>
+            </dl>
+            <div class="bridge-actions flitime-module-actions">
+              <button type="button" class="btn btn-ghost" data-flitime="time-send" disabled>本机校准 Flitime</button>
+              <button type="button" class="btn btn-ghost" data-flitime="time-read" disabled>Flitime 校准面板</button>
+            </div>
+            <p class="bridge-message" data-flitime="time-message" role="status"></p>
+          </section>
+
+          <section class="flitime-module flitime-summary" aria-label="天气">
+            <button type="button" class="flitime-fold-head" data-flitime="weather-toggle"
+              aria-expanded="false" aria-controls="flitime-weather-days">
+              <span class="flitime-module-title">天气</span>
+              <span class="flitime-fold-value">逐日同步</span>
+            </button>
+            <div class="flitime-card-content">
+              <p class="flitime-today" data-flitime="weather-value">—</p>
+              <p class="flitime-detail">上海临港 · <time data-flitime="weather-observed">—</time></p>
+              <dl class="flitime-readings flitime-weather-readings">
+                <div><dt>体感</dt><dd data-flitime="weather-feels">—</dd></div>
+                <div><dt>湿度</dt><dd data-flitime="weather-humidity">—</dd></div>
+                <div><dt>风速</dt><dd data-flitime="weather-wind">—</dd></div>
+                <div><dt>降水率</dt><dd data-flitime="weather-rain">—</dd></div>
+              </dl>
+              <p class="bridge-message" data-flitime="weather-feed-message" role="status"></p>
+              <button type="button" class="btn btn-ghost" data-flitime="weather-retry" hidden>重试读取</button>
+            </div>
+          </section>
+
+          <section class="flitime-module flitime-summary" aria-label="卦象">
+            <button type="button" class="flitime-fold-head" data-flitime="oracle-toggle"
+              aria-expanded="false" aria-controls="flitime-oracle-details">
+              <span class="flitime-module-title">卦象</span>
+              <span class="flitime-fold-value" data-flitime="oracle-count">本机历史</span>
+            </button>
+            <div class="flitime-card-content">
+              <p class="flitime-detail" data-flitime="oracle-preview-empty">暂无本机记录</p>
+              <ul class="flitime-oracle-preview" data-flitime="oracle-preview" aria-label="最近一卦" hidden></ul>
+            </div>
+          </section>
+
+          <section class="flitime-module flitime-expanded" id="flitime-weather-days"
+            data-flitime="weather-details" aria-labelledby="flitime-weather-title" hidden>
+            <div class="flitime-expanded-head">
+              <h3 class="flitime-module-title" id="flitime-weather-title">逐日天气</h3>
+              <button type="button" class="btn btn-ghost" data-flitime="weather-send" disabled>立即同步</button>
+            </div>
+            <p class="flitime-detail" data-flitime="weather-days-status" role="status">正在读取逐日数据…</p>
+            <p class="bridge-message" data-flitime="weather-detail"></p>
+            <p class="bridge-message" data-flitime="weather-message" role="status"></p>
+            <div class="flitime-weather-days" data-flitime="weather-days-list" hidden>
+              <div>
+                <h4>历史 <span data-flitime="weather-past-count"></span></h4>
+                <div class="flitime-days-scroll" tabindex="0" aria-label="历史天气">
+                  <table class="flitime-days-table">
+                    <thead><tr><th scope="col">日期</th><th scope="col">天气</th><th scope="col">日均温</th><th scope="col">日雨量</th></tr></thead>
+                    <tbody data-flitime="weather-past"></tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h4>预报（含今天） <span data-flitime="weather-forecast-count"></span></h4>
+                <div class="flitime-days-scroll" tabindex="0" aria-label="天气预报">
+                  <table class="flitime-days-table">
+                    <thead><tr><th scope="col">日期</th><th scope="col">天气</th><th scope="col">日均温</th><th scope="col">日雨量</th></tr></thead>
+                    <tbody data-flitime="weather-forecast"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="flitime-module flitime-expanded" id="flitime-oracle-details"
+            data-flitime="oracle-details" aria-labelledby="flitime-oracle-title" hidden>
+            <div class="flitime-module-head"><h3 id="flitime-oracle-title">卦象历史</h3></div>
+            <p class="flitime-detail" data-flitime="oracle-empty" hidden></p>
+            <ul class="flitime-oracle-history" data-flitime="oracle-history" aria-label="卦象历史" tabindex="0" hidden></ul>
+            <div class="bridge-actions flitime-module-actions">
+              <button type="button" class="btn btn-ghost" data-flitime="oracle-sync" disabled>同步卦象</button>
+              <button type="button" class="btn btn-ghost" data-flitime="oracle-older" hidden>更早记录</button>
+              <button type="button" class="btn btn-ghost" data-flitime="oracle-newest" hidden>返回最新</button>
+            </div>
+            <p class="bridge-message" data-flitime="oracle-message" role="status"></p>
+          </section>
+        </div>
       </section>
 
       <div class="console-panel audio-console" data-role="audio-panel" id="audio-panel">
@@ -218,7 +354,7 @@
               <div class="audio-drop" data-role="audio-drop" tabindex="0" role="button" aria-label="选择要播放的音频文件">
                 <span class="audio-drop-title">拖入音频，或点此选择</span>
                 <small class="audio-format-list"><span>NCM · FLAC · MP3 · WAV</span> <span>AAC · M4A · OGG · Opus</span></small>
-                <small class="audio-decode-note">本机解码 · 48 kHz / 16-bit / 单声道</small>
+                <small class="audio-decode-note" data-role="audio-decode-note">本机解码 · 等待音频服务</small>
               </div>
               <div class="audio-play-foot" data-role="audio-play-panel" hidden>
                 <p class="audio-track-title" data-role="audio-play-name"></p>
@@ -234,6 +370,26 @@
                   <button class="btn btn-ghost" data-role="audio-play-retry" hidden>重新选择文件</button>
                 </div>
               </div>
+            </div>
+            <div class="presence-music" role="group" aria-label="有言歌单">
+              <div class="presence-music-controls">
+                <button type="button" class="btn btn-ghost" data-music="choose" aria-expanded="false" aria-controls="presence-music-folder" disabled>指定文件夹</button>
+                <div class="presence-music-modes" role="group" aria-label="播放模式">
+                  <button type="button" class="btn btn-ghost" data-music-mode="sequence" aria-pressed="false" disabled>顺序</button>
+                  <button type="button" class="btn btn-ghost" data-music-mode="random" aria-pressed="false" disabled>随机</button>
+                  <button type="button" class="btn btn-ghost" data-music-mode="single" aria-pressed="false" disabled>单曲</button>
+                </div>
+              </div>
+              <div class="presence-music-controls" role="group" aria-label="播放控制">
+                <button type="button" class="btn btn-ghost" data-music="previous" disabled>上一曲</button>
+                <button type="button" class="btn" data-music="play" disabled>播放</button>
+                <button type="button" class="btn btn-ghost" data-music="next" disabled>下一曲</button>
+              </div>
+              <form class="presence-music-folder" id="presence-music-folder" hidden>
+                <input type="text" data-music="directory" aria-label="音频服务电脑上的文件夹路径" placeholder="输入本机音乐目录路径" required>
+                <button type="submit" class="btn btn-ghost" data-music="save">确定</button>
+              </form>
+              <p class="presence-music-status" data-music="message" role="status"></p>
             </div>
             <div class="audio-spectrum" data-role="audio-spectrum" aria-hidden="true"></div>
             </div>
@@ -357,7 +513,8 @@
   </main>
 
   <footer>
-    <p class="grad-clip grad-flame"><span>云萤 · FlitFancy</span><span class="sep"> · </span><span>献给我们所热爱的一切</span></p>
+    <p class="grad-clip grad-flame" data-role="footer-brand"><span>云萤 · FlitFancy</span><span class="sep"> · </span><span>献给我们所热爱的一切</span></p>
+    <p class="grad-clip grad-flame" data-role="footer-lyrics" hidden></p>
   </footer>
 
   <div class="admin-overlay" data-role="admin-overlay" hidden>
@@ -376,25 +533,28 @@
 
   <div class="js-error" data-role="js-error" hidden></div>
 
-  <script src="assets/firefly.js?v=1.32.0"></script>
-  <script src="assets/sitefx.js?v=1.32.0"></script>
-  <script src="assets/sensor-state.js?v=1.32.0" data-console-module="FlitFancySensorState"></script>
-  <script src="assets/admin-core.js?v=1.32.0" data-console-module="FlitFancyAdmin"></script>
-  <script src="assets/refresh-scheduler.js?v=1.32.0" data-console-module="FlitFancyRefresh"></script>
-  <script src="assets/console-overview.js?v=1.32.0" data-console-module="FlitFancyConsoleOverview"></script>
-  <script src="assets/console-sensors.js?v=1.32.0" data-console-module="FlitFancyConsoleSensors"></script>
-  <script src="assets/console-sensor-ota.js?v=1.32.0" data-console-module="FlitFancySensorOta"></script>
-  <script src="assets/console-chat.js?v=1.32.0" data-console-module="FlitFancyConsoleChat"></script>
-  <script src="assets/console-dialogue.js?v=1.32.0" data-console-module="FlitFancyConsoleDialogue"></script>
-  <script src="assets/console-consultations.js?v=1.32.0" data-console-module="FlitFancyConsultations"></script>
-  <script src="assets/console-model-history.js?v=1.32.0" data-console-module="FlitFancyModelHistory"></script>
-  <script src="assets/console-gpt.js?v=1.32.0" data-console-module="FlitFancyConsoleGPT"></script>
-  <script src="assets/console-admin.js?v=1.32.0" data-console-module="FlitFancyConsoleAdmin"></script>
-  <script src="assets/console-services.js?v=1.32.0" data-console-module="FlitFancyConsoleServices"></script>
-  <script src="assets/console-activity.js?v=1.32.0" data-console-module="FlitFancyConsoleActivity"></script>
-  <script src="assets/console-audio-history.js?v=1.32.0" data-console-module="FlitFancyAudioHistory"></script>
-  <script src="assets/console-audio.js?v=1.32.0" data-console-module="FlitFancyConsoleAudio"></script>
-  <script src="assets/console-flitime.js?v=1.32.0"></script>
-  <script src="assets/console.js?v=1.32.0"></script>
+  <script src="assets/firefly.js?v=1.37.3"></script>
+  <script src="assets/sitefx.js?v=1.37.3"></script>
+  <script src="assets/sensor-state.js?v=1.37.3" data-console-module="FlitFancySensorState"></script>
+  <script src="assets/presence-transpose.js?v=1.37.3" data-console-module="FlitFancyPresenceTranspose"></script>
+  <script src="assets/admin-core.js?v=1.37.3" data-console-module="FlitFancyAdmin"></script>
+  <script src="assets/refresh-scheduler.js?v=1.37.3" data-console-module="FlitFancyRefresh"></script>
+  <script src="assets/footer-lyrics.js?v=1.37.3" data-console-module="FlitFancyFooterLyrics"></script>
+  <script src="assets/console-overview.js?v=1.37.3" data-console-module="FlitFancyConsoleOverview"></script>
+  <script src="assets/console-sensors.js?v=1.37.3" data-console-module="FlitFancyConsoleSensors"></script>
+  <script src="assets/console-sensor-ota.js?v=1.37.3" data-console-module="FlitFancySensorOta"></script>
+  <script src="assets/console-chat.js?v=1.37.3" data-console-module="FlitFancyConsoleChat"></script>
+  <script src="assets/console-dialogue.js?v=1.37.3" data-console-module="FlitFancyConsoleDialogue"></script>
+  <script src="assets/console-consultations.js?v=1.37.3" data-console-module="FlitFancyConsultations"></script>
+  <script src="assets/console-model-history.js?v=1.37.3" data-console-module="FlitFancyModelHistory"></script>
+  <script src="assets/console-gpt.js?v=1.37.3" data-console-module="FlitFancyConsoleGPT"></script>
+  <script src="assets/console-admin.js?v=1.37.3" data-console-module="FlitFancyConsoleAdmin"></script>
+  <script src="assets/console-services.js?v=1.37.3" data-console-module="FlitFancyConsoleServices"></script>
+  <script src="assets/console-activity.js?v=1.37.3" data-console-module="FlitFancyConsoleActivity"></script>
+  <script src="assets/console-audio-history.js?v=1.37.3" data-console-module="FlitFancyAudioHistory"></script>
+  <script src="assets/presence-music.js?v=1.37.3" data-console-module="FlitFancyPresenceMusic"></script>
+  <script src="assets/console-audio.js?v=1.37.3" data-console-module="FlitFancyConsoleAudio"></script>
+  <script src="assets/console-flitime.js?v=1.37.3" data-console-module="FlitFancyConsoleFlitime"></script>
+  <script src="assets/console.js?v=1.37.3"></script>
 </body>
 </html>

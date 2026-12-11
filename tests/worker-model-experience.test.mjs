@@ -68,6 +68,16 @@ try {
   assert.equal((await post('/admin/model/chat',{provider:'openai',model:'gpt-6-astra',profile_id:alternate.profile_id,effort:'xhigh',messages:[{role:'user',content:'x'}]})).status,200);
   assert.equal(calls.at(-1).body.model,'gpt-6-astra');
   assert.equal((await post('/admin/model/chat',{provider:'openai',model:'unconfigured-model',profile_id:alternate.profile_id,messages:[{role:'user',content:'x'}]})).status,400);
+  const beforeRejected = calls.length;
+  for (const [payload, code] of [
+    [{messages:[{role:'user',content:'check',attachments:[{mime:'application/pdf',data:'JVBERi0xLjQ='}]}]}, 'images_unsupported'],
+    [{messages:[{role:'user',content:'draw'}],image_generation:{format:'png'}}, 'image_generation_unsupported'],
+  ]) {
+    const rejected = await post('/admin/model/chat', {provider:'openai',profile_id:byName.openai.profile_id,...payload});
+    assert.equal(rejected.status,400);
+    assert.equal((await rejected.json()).code,code);
+  }
+  assert.equal(calls.length,beforeRejected,'unsupported input must not reach the paid model');
   incomplete=true;
   const unfinished=await post('/admin/model/chat',{provider:'openai',profile_id:byName.openai.profile_id,effort:'high',messages:[{role:'user',content:'x'}]});
   assert.equal(unfinished.status,502);assert.equal((await unfinished.json()).code,'incomplete_response');incomplete=false;
@@ -79,8 +89,8 @@ try {
   const status=await (await get('/admin/model/status')).json();assert.equal(status.selected_provider,'openai','per-turn selection and adding another service cannot change Firefly default');
   const anonymous=await mf.dispatchFetch('https://api.flitfancy.com/admin/model/usage');assert.equal(anonymous.status,401);
   const usage=await (await get('/admin/model/usage')).json();assert.equal(usage.today.requests,7);assert.equal(usage.today.input_tokens,460);
-  assert.equal(usage.today.output_tokens,230);assert.equal(usage.today.unknown_cost,5);assert(Math.abs(usage.today.estimated_usd-0.001334)<1e-10);
-  assert(usage.recent.some(row=>row.outcome==='error' && row.input_tokens===100),'incomplete replies can still incur tokens');
+  assert.equal(usage.today.output_tokens,230);assert.equal(usage.today.unknown_cost,4);assert(Math.abs(usage.today.estimated_usd-0.002001)<1e-10);
+  assert(usage.recent.some(row=>row.outcome==='error' && row.input_tokens===100 && row.estimated_usd > 0),'incomplete replies with a known tier still incur estimated cost');
   assert(usage.breakdown.some(row=>row.purpose==='consult' && row.model==='gpt-6.1-sol'));
   assert(!JSON.stringify(usage).includes('private fixture'));assert(!JSON.stringify(usage).includes('fixture-openai'));
   const publicStatus=await (await mf.dispatchFetch('https://api.flitfancy.com/gpt/status')).json();assert.deepEqual(publicStatus.profiles,[]);

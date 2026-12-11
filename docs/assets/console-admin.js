@@ -16,7 +16,7 @@
     const isServerOnline = opts.isServerOnline || function () { return false; };
     const onAuthenticated = opts.onAuthenticated || function () {};
     const authOnly = opts.authOnly === true;
-    const pageName = authOnly ? "presence.html" : "console.html";
+    const pageName = opts.pageName || (authOnly ? "presence.html" : "console.html");
     const adminCore = global.FlitFancyAdmin;
     let panelShell = null;
     let visitsPanel = null;
@@ -458,6 +458,7 @@
       loadConfig: loadConfig,
       showPanel: showPanel,
       setLoginRequired: setLoginRequired,
+      enterManagement: enterManagement,
     };
   }
 

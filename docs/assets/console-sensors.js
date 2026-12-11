@@ -2,77 +2,27 @@
 (function (global) {
   "use strict";
 
-  const SENSOR_META = {
-    CH0: { name: "温湿度", sensor: "SHT41" },
-    CH1: { name: "气压", sensor: "BMP580" },
-    CH2: { name: "光谱", sensor: "AS7341" },
-    CH3: { name: "光照 / UV", sensor: "LTR390" },
-    CH4: { name: "空气质量", sensor: "SGP41" },
-    CH5: { name: "二氧化碳", sensor: "SCD40" },
-    CH6: { name: "手表心率", sensor: "BLE" },
-    CH7: { name: "按压力", sensor: "HSFPAR004A" },
-  };
-
-  function formatValue(value, digits) {
-    if (value == null || isNaN(Number(value))) return "—";
-    return Number(value).toFixed(digits == null ? 1 : digits);
-  }
-
   function create(options) {
     const opts = options || {};
     const query = opts.query || function (selector) { return document.querySelector(selector); };
     const state = global.FlitFancySensorState;
+    const transpose = global.FlitFancyPresenceTranspose;
+    const {meta: SENSOR_META, formatValue, rowValues, sensorStateText, lightDerived} = transpose;
     const publicBase = opts.publicBase || "https://api.flitfancy.com";
     const refreshMs = opts.overviewRefreshMs || 60000;
     const request = opts.request;
+    const preview = query('[data-role="sensor-preview"]');
+    const previewText = query('[data-role="sensor-preview-text"]');
+    const previewButton = preview?.showModal && previewText ? document.createElement("button") : null;
     let pressureRing = [];
     let lastRows = [];
     let lastFingerprint = "";
     let cardParts = {};
     let overview = null;
+    let previewRevision = 0;
 
     function channels() {
       return Object.keys(SENSOR_META);
-    }
-
-    function rowValues(channel, row) {
-      if (!row || Number(row.ok) !== 1) return [];
-      if (channel === "CH6") {
-        return state.isOnline(row, Date.now()) ? [formatValue(row.heart_rate_bpm, 0) + " bpm"] : [];
-      }
-      if (channel === "CH7") {
-        return [formatValue(row.force_raw, 0) + " 原始码",
-          formatValue(row.force_mv, 4) + " mV"];
-      }
-      if (channel === "CH0") {
-        return [formatValue(row.temp_c, 1) + " °C", formatValue(row.rh_pct, 0) + " %RH"];
-      }
-      if (channel === "CH1") {
-        return [formatValue(Number(row.pressure_pa) / 100, 1) + " hPa",
-          formatValue(row.temp_c, 1) + " °C"];
-      }
-      if (channel === "CH2") {
-        return ["CLEAR " + formatValue(row.clear_raw, 0),
-          "NIR " + formatValue(row.nir_raw, 0)];
-      }
-      if (channel === "CH3") {
-        return ["ALS " + formatValue(row.als_raw, 0), "UV " + formatValue(row.uv_raw, 0)];
-      }
-      if (channel === "CH4") {
-        return ["VOC " + formatValue(row.voc_index, 0),
-          "NOx " + formatValue(row.nox_index, 0)];
-      }
-      if (channel === "CH5") {
-        return [formatValue(row.co2_ppm, 0) + " ppm", formatValue(row.temp_c, 1) + " °C"];
-      }
-      return [];
-    }
-
-    function sampleAgeText(row) {
-      const ageMs = state.effectiveSampleAgeMs(row, Date.now());
-      if (ageMs == null) return "";
-      const seconds = Math.max(0, Math.round(ageMs / 1000));
-      return seconds < 1 ? "刚刚" : seconds + " 秒前";
     }
 
     function notePressure(row) {
@@ -138,15 +88,7 @@
         else if (red > blue * 1.4) tone = "色调偏暖";
         return tone + " · " + flicker;
       }
-      if (channel === "CH3") {
-        if (row.als_raw == null || row.uv_raw == null) return "";
-        const ambient = Number(row.als_raw);
-        const ultraviolet = Number(row.uv_raw);
-        if (!Number.isFinite(ambient) || !Number.isFinite(ultraviolet)) return "";
-        const uvi = state.uviEstimate(ultraviolet);
-        return "≈" + Math.round(state.luxEstimate(ambient)) + " lux · UV 指数 " +
-          (uvi > 0 && uvi < 0.1 ? "<0.1" : "≈" + uvi.toFixed(1));
-      }
+      if (channel === "CH3") return lightDerived(row);
       if (channel === "CH4") {
         return "VOC " + state.vocLevel(row.voc_index) + " · NOx " +
           state.noxLevel(row.nox_index);
@@ -155,24 +97,38 @@
       return "";
     }
 
-    function sensorStateText(row) {
-      if (!row) return "等待";
-      if (row.channel === "CH6") {
-        if (state.snapshotAgeMs(row, Date.now()) > 30000) return "离线 · 感知板快照已停止更新";
-        if (state.isOnline(row, Date.now())) return "已连接 · " + sampleAgeText(row);
-        if (row.hr_state === "no_contact") return "请戴好手表";
-        if (Number(row.hr_connected) === 1) return row.hr_state === "waiting" ? "已连接 · 等待心率" : "已连接 · 心率已过期";
-        return { starting: "启动中", scanning: "寻找手表", connecting: "连接中",
-          subscribing: "订阅心率", retrying: "等待重连", error: "蓝牙暂不可用" }[row.hr_state] || "等待手表";
-      }
-      const online = state.isOnline(row, Date.now());
-      const age = sampleAgeText(row);
-      return online ? (age || "—") :
-        (Number(row.ok) === 1 ? "离线 · 快照已停止更新" : "暂无读数");
-    }
-
     function sourceLine(row) {
       return row && row.collector_name ? "经「" + String(row.collector_name) + "」上报" : "";
+    }
+
+    function clearPreview() {
+      previewRevision++;
+      if (previewButton) previewText.textContent = "";
+      if (preview?.open) preview.close();
+    }
+
+    if (previewButton) {
+      previewButton.type = "button";
+      previewButton.className = "btn btn-ghost sensor-preview-button";
+      previewButton.textContent = "转置";
+      previewButton.title = "查看交给聊天的数据";
+      previewButton.setAttribute("aria-haspopup", "dialog");
+      previewButton.setAttribute("aria-controls", "sensor-preview");
+      previewButton.addEventListener("click", async function () {
+        if (preview.open) return;
+        const revision = ++previewRevision;
+        const capturedAt = Date.now();
+        const sensing = transpose.sensingSnapshot(lastRows, capturedAt);
+        previewText.textContent = "正在读取…";
+        preview.showModal();
+        const flitime = await Promise.resolve().then(() => opts.readFlitime?.()).catch(() => null);
+        if (!preview.open || revision !== previewRevision) return;
+        previewText.textContent = transpose.compose(sensing, flitime, capturedAt).text;
+      });
+      preview.addEventListener("close", function () {
+        if (preview.open) return;
+        clearPreview();
+      });
     }
 
     function updateSummary(rows) {
@@ -222,6 +178,7 @@
       cardParts = {};
       const byChannel = {};
       (rows || []).forEach(function (row) { byChannel[row.channel] = row; });
+      const restorePreviewFocus = previewButton && document.activeElement === previewButton;
       grid.textContent = "";
       channels().forEach(function (channel) {
         const meta = SENSOR_META[channel];
@@ -232,7 +189,7 @@
         const top = document.createElement("div");
         top.className = "sensor-card-top";
         const label = document.createElement("span");
-        label.textContent = channel + " · " + meta.sensor + " · " + meta.name;
+        label.textContent = channel + " · " + meta.sensor + " · " + (meta.cardName || meta.name);
         const status = document.createElement("span");
         status.className = "sensor-state";
         status.textContent = sensorStateText(row);
@@ -254,6 +211,8 @@
         card.addEventListener("click", function () { overview.toggle(channel); });
         grid.appendChild(card);
       });
+      if (previewButton) grid.appendChild(previewButton);
+      if (restorePreviewFocus) previewButton.focus({preventScroll: true});
     }
 
     overview = global.FlitFancyConsoleOverview.create({
@@ -284,18 +243,19 @@
       notePressure: notePressure,
       overview: overview,
       clearPrivate: function () {
+        clearPreview();
         overview.clearPrivate();
         lastFingerprint = "";
         cardParts = {};
         render(lastRows);
       },
-      dispose: function () { overview.dispose(); },
+      dispose: function () { clearPreview(); overview.dispose(); },
     };
   }
 
   global.FlitFancyConsoleSensors = {
     create: create,
-    formatValue: formatValue,
-    meta: SENSOR_META,
+    formatValue: (...args) => global.FlitFancyPresenceTranspose.formatValue(...args),
+    get meta() { return global.FlitFancyPresenceTranspose.meta; },
   };
 })(window);

@@ -1,6 +1,9 @@
 """Production schema-5 parsing, storage, authenticated routes and public-sync boundary."""
 import json
 import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 from unittest import mock
@@ -54,6 +57,33 @@ def run():
             assert sender.call_args.args[1]['rows'] == [row]
             server.sync_public_history()
             assert all(item['channel'] != 'CH6' for item in sender.call_args.args[1]['rows'])
+        now = datetime.now(server.CST) - timedelta(minutes=1)
+        with closing(server.db()) as con, con:
+            con.executemany(
+                "INSERT INTO sensors(ts, board, channel, ok, temp_c, extra) VALUES(?,?,?,?,?,?)",
+                (((now - timedelta(minutes=10*step)).isoformat(), 'fixture', 'CH%d' % channel, 1, 21.5, '{}')
+                 for step in range(156) for channel in range(6)),
+            )
+        expected = server.public_environment_rows(server.compute_history_buckets(26))
+        assert len(expected) >= 936
+        with mock.patch.object(server, 'worker_post', return_value=(True, '')) as sender:
+            assert server.sync_public_history()[0]
+            assert sender.call_count > 1, 'full history must be split across requests'
+            sent = []
+            for call in sender.call_args_list:
+                endpoint, payload = call.args[:2]
+                assert endpoint == '/admin/sensors-history'
+                assert 0 < len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) <= 64 * 1024
+                sent.extend(payload['rows'])
+            assert sent == expected, 'all buckets must still be sent once'
+        with mock.patch.object(server, 'sync_public_history',
+                               side_effect=[sqlite3.OperationalError('fixture temporary failure'), (True, '')]), \
+                mock.patch.object(server, 'sync_pending_memories', return_value=(1, '')) as memories, \
+                mock.patch.object(server, 'sync_pending_public_config', return_value=(True, '')) as config_sync:
+            server._run_public_sync_round()
+            server._run_public_sync_round()
+            assert memories.call_count == config_sync.call_count == 2
+
         with mock.patch.object(server._sensor_sync_queue, 'enqueue') as enqueue:
             server.queue_public_sensor_sync([row, environment])
             assert enqueue.call_args.args[0] == [row, environment]

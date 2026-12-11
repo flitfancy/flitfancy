@@ -173,6 +173,9 @@ class SMBStorage:
 
 
 CHUNK_BYTES = 4 * 1024 * 1024
+UPLOAD_WINDOW = 4
+STREAM_BUFFER_BYTES = 1024 * 1024
+STREAM_CHECKPOINT_BYTES = 16 * 1024 * 1024
 BATCH_MAX_FILES = 32
 BATCH_MAX_BYTES = CHUNK_BYTES
 BATCH_MAX_FILE_BYTES = 256 * 1024
@@ -200,6 +203,7 @@ class BridgeService:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.tasks = {}
+        self.upload_readers = {}
         self.lease = None
         self.thread = None
         self.storage = None
@@ -279,7 +283,9 @@ class BridgeService:
             self.thread.join(timeout=30)
             if self.thread.is_alive():
                 raise RuntimeError("bridge worker still running")
-        with self.lock:
+        with self.changed:
+            if not self.changed.wait_for(lambda: not self.upload_readers, timeout=12):
+                raise RuntimeError("bridge receiver still running")
             self._close_storage()
             if self.lease is not None:
                 self.lease.close()
@@ -309,7 +315,9 @@ class BridgeService:
 
     def _reap(self):
         for task in self.tasks.values():
-            if (task["state"] == "receiving" or task.get("retryable")) and self.clock() - task["updated_at"] > TASK_TTL:
+            if (task["id"] not in self.upload_readers
+                    and (task["state"] == "receiving" or task.get("retryable"))
+                    and self.clock() - task["updated_at"] > TASK_TTL):
                 self._part(task["id"]).unlink(missing_ok=True)
                 task.update(state="expired", retryable=False, error="任务已超时，请重新提交文件")
         while len(self.tasks) >= 64:
@@ -353,20 +361,28 @@ class BridgeService:
             if task_id is not None:
                 task = self._task(task_id)
                 if wait_ms:
-                    self.changed.wait_for(lambda: task['state'] not in {'queued', 'sending', 'verifying', 'testing'}, wait_ms / 1000)
-                return copy.deepcopy(task)
+                    self.changed.wait_for(
+                        lambda: task_id not in self.upload_readers
+                        and task['state'] not in {'queued', 'sending', 'verifying', 'testing'}, wait_ms / 1000)
+                return {**copy.deepcopy(task), 'uploading': task_id in self.upload_readers}
+            ordered = sorted(self.tasks.values(), key=lambda task: task["created_at"], reverse=True)
             return {"configured": self.config()["configured"],
-                    "tasks": copy.deepcopy(sorted(self.tasks.values(), key=lambda task: task["created_at"], reverse=True))}
+                    "tasks": [{**copy.deepcopy(task), 'uploading': task['id'] in self.upload_readers} for task in ordered]}
 
     def _part(self, task_id):
         return self.root / (task_id + ".part")
 
-    def _new(self, kind, **values):
+    def _new(self, kind, *, persist=True, **values):
         task_id = uuid4().hex
         task = {"id": task_id, "kind": kind, "created_at": self.clock(), "updated_at": self.clock(),
                 "received_bytes": 0, "sent_bytes": 0, "retryable": False, "error": None, **values}
         self.tasks[task_id] = task
-        self._save()
+        if persist:
+            try:
+                self._save()
+            except OSError:
+                del self.tasks[task_id]
+                raise
         return task
 
     def begin(self, data):
@@ -401,17 +417,15 @@ class BridgeService:
     def chunk(self, task_id, offset, length, stream):
         with self.lock:
             task = self._task(task_id)
-            if task["state"] != "receiving" or offset != task["received_bytes"]:
+            if task["state"] != "receiving" or offset != task["received_bytes"] or task_id in self.upload_readers:
                 raise BridgeError("任务状态或分块偏移不符，请读取任务状态后重试", 409)
             if not 0 < length <= CHUNK_BYTES or offset + length > task["size"]:
                 raise BridgeError("分块大小无效")
             # Read before appending: an interrupted HTTP request never commits a partial chunk.
-            try:
-                body = stream.read(length)
-            except OSError:
-                raise BridgeError("分块接收中断，可从当前偏移重试", 400) from None
-            if len(body) != length:
-                raise BridgeError("分块数据不完整，可从当前偏移重试")
+            body = self._read_block(stream, length)
+            # A v1 caller can continue the contiguous prefix of a v2 upload.
+            if task.get("received_parts"):
+                self._checkpoint(task, offset, {})
             with self._part(task_id).open("r+b") as handle:
                 handle.seek(offset)
                 try:
@@ -421,9 +435,119 @@ class BridgeService:
                 except OSError:
                     handle.truncate(offset)
                     raise
-            task.update(received_bytes=offset + length, updated_at=self.clock())
-            self._save()
+            self._checkpoint(task, offset + length, {})
             return copy.deepcopy(task)
+
+    @staticmethod
+    def _read_block(stream, length):
+        try:
+            body = stream.read(length)
+        except OSError:
+            raise BridgeError("分块接收中断，可重试此分块", 400) from None
+        if len(body) != length:
+            raise BridgeError("分块数据不完整，可重试此分块")
+        return body
+
+    def _checkpoint(self, task, prefix, parts):
+        previous = task.copy()
+        task.update(received_bytes=prefix, received_parts=parts, updated_at=self.clock())
+        try:
+            self._save()
+        except OSError:
+            task.clear()
+            task.update(previous)
+            raise
+
+    def _release_upload(self, task_id, offset):
+        with self.changed:
+            readers = self.upload_readers[task_id]
+            readers.remove(offset)
+            if not readers:
+                del self.upload_readers[task_id]
+            self.changed.notify_all()
+
+    def upload_part(self, task_id, offset, length, stream):
+        """Receive one bounded, aligned part. Only a durable prefix can be committed."""
+        with self.lock:
+            task = self._task(task_id)
+            size, prefix = task["size"], task["received_bytes"]
+            if not 0 <= offset < size or length != min(CHUNK_BYTES - offset % CHUNK_BYTES, size - offset):
+                raise BridgeError("分块大小或偏移无效")
+            if task["state"] != "receiving":
+                raise BridgeError("任务未在接收文件", 409)
+            readers = self.upload_readers.get(task_id, set())
+            if None in readers:
+                raise BridgeError("文件正在流式接收", 409)
+            saved = offset + length <= prefix or task.get("received_parts", {}).get(str(offset)) == length
+            if not saved:
+                window_end = (prefix // CHUNK_BYTES + UPLOAD_WINDOW) * CHUNK_BYTES
+                if offset < prefix or offset >= window_end or (offset != prefix and offset % CHUNK_BYTES):
+                    raise BridgeError("分块偏移超出接收窗口，请读取任务状态后重试", 409)
+                if offset in readers or len(readers) >= UPLOAD_WINDOW:
+                    raise BridgeError("分块正在接收，请读取任务状态后重试", 409)
+                self.upload_readers.setdefault(task_id, readers).add(offset)
+        if saved:
+            # Drain a retry before replying so closing HTTP/1.0 cannot reset its response.
+            self._read_block(stream, length)
+            with self.lock:
+                return copy.deepcopy(task)
+        try:
+            # Socket reads can overlap. Serialize the writes and publication of their offsets.
+            body = self._read_block(stream, length)
+            with self.lock:
+                with self._part(task_id).open("r+b") as handle:
+                    handle.seek(offset)
+                    if handle.write(body) != length:
+                        raise OSError("incomplete bridge staging write")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                parts = {**task.get("received_parts", {}), str(offset): length}
+                prefix = task["received_bytes"]
+                while str(prefix) in parts:
+                    prefix += parts.pop(str(prefix))
+                self._checkpoint(task, prefix, parts)
+                return copy.deepcopy(task)
+        finally:
+            self._release_upload(task_id, offset)
+
+    def upload_stream(self, task_id, offset, length, stream):
+        """Read a direct request in bounded buffers, retaining checkpoints across disconnects."""
+        with self.lock:
+            task = self._task(task_id)
+            if task["state"] != "receiving" or offset != task["received_bytes"] or task_id in self.upload_readers:
+                raise BridgeError("任务状态或断点已变化，请读取任务状态后重试", 409)
+            if length <= 0 or offset + length != task["size"]:
+                raise BridgeError("流式请求须包含从断点到文件末尾的数据")
+            # Switching from WAN retains the durable prefix. The stream rewrites any later parts.
+            if task.get("received_parts"):
+                self._checkpoint(task, offset, {})
+            self.upload_readers[task_id] = {None}
+        cursor = checkpoint = offset
+        try:
+            with self._part(task_id).open("r+b") as handle:
+                handle.seek(offset)
+                while cursor < offset + length:
+                    try:
+                        block = stream.read(min(STREAM_BUFFER_BYTES, offset + length - cursor))
+                    except OSError:
+                        block = b""
+                    if block:
+                        if handle.write(block) != len(block):
+                            raise OSError("incomplete bridge staging write")
+                        cursor += len(block)
+                    if cursor > checkpoint and (not block or cursor == offset + length
+                                                or cursor - checkpoint >= STREAM_CHECKPOINT_BYTES):
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        with self.lock:
+                            self._checkpoint(task, cursor, {})
+                        checkpoint = cursor
+                    if not block:
+                        raise BridgeError("流式上传中断，已保存接收断点", 400)
+            with self.lock:
+                return copy.deepcopy(task)
+        finally:
+            self._release_upload(task_id, None)
 
     def begin_batch(self, data):
         with self.lock:
@@ -473,6 +597,8 @@ class BridgeService:
     def cancel(self, task_id):
         with self.lock:
             task = self._task(task_id)
+            if task_id in self.upload_readers:
+                raise BridgeError("文件正在接收，请暂停后再取消", 409)
             if task["state"] in {"queued", "sending", "verifying", "testing"}:
                 raise BridgeError("NAS 操作已开始，等待任务完成后再操作", 409)
             self._part(task_id).unlink(missing_ok=True)
@@ -488,9 +614,11 @@ class BridgeService:
                 raise BridgeError("这不是文件传输任务", 409)
             if task["state"] in {"queued", "sending", "verifying", "succeeded"}:
                 return copy.deepcopy(task)
-            if not (task["state"] == "receiving" or task.get("retryable")) or task["received_bytes"] != task["size"]:
+            if (task_id in self.upload_readers or task["received_bytes"] != task["size"]
+                    or not (task["state"] == "receiving" or task.get("retryable"))):
                 raise BridgeError("文件尚未接收完整或任务不可重试", 409)
             settings = self._settings()
+            previous = copy.deepcopy(task)
             task.update(state="queued", error=None, retryable=False, sent_bytes=0, updated_at=self.clock())
             if task['kind'] == 'batch':
                 for item in task['files']:
@@ -498,7 +626,7 @@ class BridgeService:
                         item.update(state='pending', error=None, sent_bytes=0)
                 task['sent_bytes'] = sum(item['sent_bytes'] for item in task['files'])
             task['attempts'] = task.get('attempts', 0) + 1
-            self._launch(task, settings)
+            self._launch(task, settings, previous=previous)
             return copy.deepcopy(task)
 
     def directories(self, data):
@@ -512,7 +640,7 @@ class BridgeService:
                            key=lambda path: (path.count("/"), path))
             if sum(len(path.encode("utf-8")) for path in paths) > 900000:
                 raise BridgeError("目录列表过大，请分批上传")
-            task = self._new("directories", state="queued", size=0, paths=paths, directory_count=len(paths), completed_directories=0)
+            task = self._new("directories", persist=False, state="queued", size=0, paths=paths, directory_count=len(paths), completed_directories=0)
             self._launch(task, settings)
             return copy.deepcopy(task)
 
@@ -520,19 +648,32 @@ class BridgeService:
         with self.lock:
             self._idle()
             settings = self._settings()
-            task = self._new("connection", state="testing", size=0)
+            task = self._new("connection", persist=False, state="testing", size=0)
             self._launch(task, settings)
             return copy.deepcopy(task)
 
-    def _launch(self, task, settings):
-        self._save()
-        self.thread = threading.Thread(target=self._worker, args=(task["id"], settings), daemon=True, name="nas-bridge")
+    def _launch(self, task, settings, *, previous=None):
+        persisted = False
         try:
-            self.thread.start()
-        except Exception:
-            task.update(state="failed", retryable=task["kind"] in {"transfer", "batch"}, error="无法启动传输任务")
             self._save()
-            raise BridgeError("无法启动传输任务", 503) from None
+            persisted = True
+            thread = threading.Thread(target=self._worker, args=(task["id"], settings),
+                                      daemon=True, name="nas-bridge")
+            thread.start()
+        except Exception:
+            if previous is None:
+                del self.tasks[task["id"]]
+            else:
+                # The bytes in staging still belong to the previous retryable task.
+                self.tasks[task["id"]] = previous
+            if persisted:
+                try:
+                    self._save()
+                except OSError:
+                    pass  # Keep the restored in-memory state available for retry.
+            self.changed.notify_all()
+            raise BridgeError("无法保存或启动传输任务，可以重试", 503) from None
+        self.thread = thread
 
     def _update(self, task_id, **values):
         with self.lock:

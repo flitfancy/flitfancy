@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="canonical" href="https://flitfancy.com/tianxin.html">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='24' fill='%23f5b84b' opacity='0.22'/%3E%3Ccircle cx='32' cy='32' r='12' fill='%23f5b84b'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23ffe9c4'/%3E%3C/svg%3E">
+  <title>天心 — 云萤 · FlitFancy</title>
+  <meta name="description" content="和小流萤对话，查看天心的状态与真实回合记录。">
+  <link rel="stylesheet" href="assets/style.css?v=1.37.3">
+  <link rel="stylesheet" href="assets/tianxin.css?v=1.37.3">
+  <script src="assets/track.js?v=1.37.3" defer></script>
+</head>
+<body class="console-page tianxin-page">
+  <canvas id="sky" aria-hidden="true"></canvas>
+
+  <header class="nav">
+    <a class="brand grad-clip grad-flame" href="index.html">云萤 · FlitFancy</a>
+    <nav>
+      <a href="index.html" class="grad-clip grad-cool">首页</a>
+      <a href="journal.html" class="grad-clip grad-cool">旅途</a>
+      <a href="presence.html" class="grad-clip grad-cool">存在</a>
+      <a href="tianxin.html" class="active grad-clip grad-cool">天心</a>
+      <a href="console.html" class="grad-clip grad-cool">控制台</a>
+      <a href="about.html" class="grad-clip grad-cool">关于</a>
+      <a href="resources.html" class="grad-clip grad-cool">资源</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="section tianxin" id="tianxin" data-role="tianxin" aria-labelledby="tianxin-title">
+      <div class="console-title">
+        <h1 id="tianxin-title" class="grad-title grad-clip grad-flame">天心</h1>
+      </div>
+      <div class="console-status">
+        <span class="dot" data-role="dot"></span>
+        <span data-role="status">正在连接服务…</span>
+        <span class="ffs-actions" hidden>
+          <button class="btn" data-role="admin-logout" type="button" hidden>退出管理</button>
+        </span>
+      </div>
+      <p class="hint" data-role="module-error" role="status" hidden>
+        <span data-role="module-error-text"></span>
+        <button class="btn btn-ghost" data-role="module-reload" type="button">刷新页面</button>
+      </p>
+
+      <div class="tianxin-head">
+        <p class="hint" data-tianxin="status" role="status">登录后可查看回合记录</p>
+        <div class="tianxin-controls" data-tianxin="controls" hidden>
+          <label>回合 <select data-tianxin="round" aria-label="查看回合"><option value="">最新记录</option></select></label>
+          <button class="btn btn-ghost" type="button" data-tianxin="refresh">刷新</button>
+        </div>
+      </div>
+      <div class="tianxin-layout">
+        <section class="console-panel dialogue-console tianxin-center" id="chat-panel" aria-labelledby="tianxin-chat-title">
+          <div class="dialogue-title-row">
+            <h2 id="tianxin-chat-title" data-role="chat-title">与小流萤对话</h2>
+            <span class="tianxin-model" data-tianxin="model" hidden></span>
+          </div>
+          <button class="btn btn-ghost" type="button" data-tianxin="login" hidden>登录管理</button>
+          <a class="btn btn-ghost" href="https://console.flitfancy.com/tianxin.html#login" data-tianxin="private-link" hidden>打开管理端</a>
+          <div data-tianxin="chat" hidden>
+            <div class="dialogue-header" data-role="dialogue-header" hidden>
+              <span class="dialogue-state" data-role="dialogue-state" role="status">正在连接…</span>
+              <span class="hint" data-role="dialogue-note">共享本机对话</span>
+            </div>
+            <div class="chat-log" data-role="chat-log" aria-live="polite"></div>
+            <div class="chat-form">
+              <div class="chat-field">
+                <textarea rows="2" aria-label="聊天消息" placeholder="接着刚才的话聊…" data-role="chat-input" disabled></textarea>
+                <button class="btn chat-send" type="button" data-role="chat-send" disabled>发送</button>
+              </div>
+            </div>
+            <p class="hint status-gap" data-role="chat-status" role="status"></p>
+            <div class="gpt-actions" data-role="firefly-history-controls">
+              <button type="button" class="btn btn-ghost" data-role="firefly-new" disabled>新对话</button>
+              <label class="gpt-history-picker">历史对话
+                <select data-role="firefly-history" aria-label="小流萤历史对话" disabled><option value="">正在同步</option></select>
+              </label>
+            </div>
+          </div>
+        </section>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="words" disabled>
+          <span class="tianxin-panel-heading"><strong>状态词</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>存在页转置</span>
+        </button>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="state" disabled>
+          <span class="tianxin-panel-heading"><strong>状态</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>当时的状态和关注</span>
+        </button>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="prompt" disabled>
+          <span class="tianxin-panel-heading"><strong>提示词</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>本轮系统提示词</span>
+        </button>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="context" disabled>
+          <span class="tianxin-panel-heading"><strong>上下文</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>本轮消息和对话历史</span>
+        </button>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="knowledge" disabled>
+          <span class="tianxin-panel-heading"><strong>知识库</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>本轮资料来源</span>
+        </button>
+        <button class="tianxin-panel" type="button" data-tianxin-panel="trace" disabled>
+          <span class="tianxin-panel-heading"><strong>思考链</strong><span data-tianxin-time>—</span></span>
+          <span data-tianxin-preview>本轮处理记录</span>
+        </button>
+      </div>
+      <dialog class="tianxin-detail" data-tianxin="detail" aria-labelledby="tianxin-detail-title">
+        <div class="tianxin-detail-head">
+          <h3 id="tianxin-detail-title" data-tianxin="detail-title"></h3>
+          <form method="dialog"><button class="btn btn-ghost" autofocus>关闭</button></form>
+        </div>
+        <pre data-tianxin="detail-content"></pre>
+      </dialog>
+    </section>
+  </main>
+
+  <footer>
+    <p class="grad-clip grad-flame" data-role="footer-brand"><span>云萤 · FlitFancy</span><span class="sep"> · </span><span>献给我们所热爱的一切</span></p>
+    <p class="grad-clip grad-flame" data-role="footer-lyrics" hidden></p>
+  </footer>
+
+  <div class="admin-overlay" data-role="admin-overlay" hidden>
+    <div class="admin-card">
+      <h2>管理员登录</h2>
+      <p class="hint">Who are you</p>
+      <input type="text" data-role="admin-username" placeholder="用户名" autocomplete="username">
+      <input type="password" data-role="admin-password" placeholder="管理密码" autocomplete="current-password">
+      <div class="admin-actions">
+        <button class="btn" type="button" data-role="admin-login">登录</button>
+        <button class="btn btn-ghost" type="button" data-role="admin-cancel">取消</button>
+      </div>
+      <p class="hint status-gap" data-role="admin-login-status"></p>
+    </div>
+  </div>
+
+  <div class="js-error" data-role="js-error" hidden></div>
+
+  <script src="assets/firefly.js?v=1.37.3"></script>
+  <script src="assets/sitefx.js?v=1.37.3"></script>
+  <script src="assets/admin-core.js?v=1.37.3" data-console-module="FlitFancyAdmin"></script>
+  <script src="assets/sensor-state.js?v=1.37.3" data-console-module="FlitFancySensorState"></script>
+  <script src="assets/presence-transpose.js?v=1.37.3" data-console-module="FlitFancyPresenceTranspose"></script>
+  <script src="assets/refresh-scheduler.js?v=1.37.3" data-console-module="FlitFancyRefresh"></script>
+  <script src="assets/footer-lyrics.js?v=1.37.3" data-console-module="FlitFancyFooterLyrics"></script>
+  <script src="assets/console-dialogue.js?v=1.37.3" data-console-module="FlitFancyConsoleDialogue"></script>
+  <script src="assets/tianxin.js?v=1.37.3" data-console-module="FlitFancyTianxin"></script>
+  <script src="assets/console-admin.js?v=1.37.3" data-console-module="FlitFancyConsoleAdmin"></script>
+  <script src="assets/console.js?v=1.37.3"></script>
+</body>
+</html>

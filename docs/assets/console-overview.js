@@ -362,9 +362,13 @@
       const context = canvas.getContext("2d");
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
+      const textStyle = typeof global.getComputedStyle === "function" ? global.getComputedStyle(canvas) : null;
+      const fontOffset = textStyle ? parseFloat(textStyle.getPropertyValue("--fs-offset")) || 0 : 0;
+      const chartFont = 'Consolas, "LXGW WenKai Screen", monospace';
+      const labelSize = 11 + fontOffset;
+      const rowHeight = labelSize + 3;
       const empty = function (text) {
         context.fillStyle = "rgba(139, 148, 168, 0.8)";
-        const textStyle = typeof global.getComputedStyle === "function" ? global.getComputedStyle(canvas) : null;
         const textFamily = textStyle ? textStyle.fontFamily : "sans-serif";
         const textSize = textStyle ? parseFloat(textStyle.getPropertyValue("--fs-min")) || 16 : 16;
         context.font = textSize + "px " + (textFamily || "sans-serif");
@@ -393,10 +397,10 @@
         empty("请打开至少一条曲线");
         return;
       }
-      const padLeft = 48;
+      const padLeft = 48 + fontOffset * 3;
       const padRight = 12;
       const padBottom = 26;
-      const padTop = 14 + plotted.length * 14;
+      const padTop = 14 + fontOffset + plotted.length * rowHeight;
       const plotWidth = width - padLeft - padRight;
       const plotHeight = height - padTop - padBottom;
       const x = function (index) {
@@ -405,7 +409,7 @@
       };
 
       const first = plotted[0];
-      context.font = '10px Consolas, "LXGW WenKai Screen", monospace';
+      context.font = (10 + fontOffset) + "px " + chartFont;
       context.textAlign = "right";
       for (let level = 0; level <= 4; level++) {
         const value = first.min + (first.max - first.min) * level / 4;
@@ -454,7 +458,7 @@
         }
       });
 
-      context.font = '11px Consolas, "LXGW WenKai Screen", monospace';
+      context.font = labelSize + "px " + chartFont;
       context.textAlign = "left";
       plotted.forEach(function (item, index) {
         const average = item.valid.reduce(function (sum, value) {
@@ -463,7 +467,7 @@
         context.fillStyle = item.color;
         context.fillText(item.label + " 平均 " + format(average, item.digits) + " " +
           item.unit + " · 最低 " + format(item.min, item.digits) + " · 最高 " +
-          format(item.max, item.digits), 4, 15 + index * 14);
+          format(item.max, item.digits), 4, 15 + fontOffset + index * rowHeight);
       });
 
       if (hoverIndex != null) {
@@ -476,7 +480,6 @@
         context.lineTo(x(index), padTop + plotHeight);
         context.stroke();
         context.setLineDash([]);
-        context.font = '11px Consolas, "LXGW WenKai Screen", monospace';
         const lines = plotted.map(function (item) {
           const value = item.values[index];
           return {
@@ -491,7 +494,7 @@
           boxWidth = Math.max(boxWidth, context.measureText(line.text).width);
         });
         boxWidth += 20;
-        const boxHeight = lines.length * 14 + 30;
+        const boxHeight = lines.length * rowHeight + 30 + fontOffset;
         const boxX = width - padRight - boxWidth;
         const boxY = padTop + 2;
         context.fillStyle = "rgba(15, 23, 42, 0.88)";
@@ -504,22 +507,20 @@
         context.textAlign = "left";
         lines.forEach(function (line, lineIndex) {
           context.fillStyle = line.color;
-          context.fillText(line.text, boxX + 10, boxY + 18 + lineIndex * 14);
+          context.fillText(line.text, boxX + 10, boxY + 18 + fontOffset + lineIndex * rowHeight);
         });
         context.fillStyle = "rgba(139, 148, 168, 0.9)";
-        context.fillText(time, boxX + 10, boxY + 18 + lines.length * 14);
+        context.fillText(time, boxX + 10, boxY + 18 + fontOffset + lines.length * rowHeight);
       }
 
       context.fillStyle = "rgba(139, 148, 168, 0.9)";
-      context.font = '11px Consolas, "LXGW WenKai Screen", monospace';
-      [0, 0.25, 0.5, 0.75, 1].forEach(function (point, pointIndex) {
-        const index = Math.round(point * (buckets.length - 1));
+      const intervals = plotWidth >= labelSize * 18 ? 4 : 2;
+      for (let tick = 0; tick <= intervals; tick++) {
+        const index = Math.round(tick / intervals * (buckets.length - 1));
         const time = String(buckets[index].bucket || "").slice(11, 16);
-        if (pointIndex === 0) context.textAlign = "left";
-        else if (pointIndex === 4) context.textAlign = "right";
-        else context.textAlign = "center";
+        context.textAlign = tick === 0 ? "left" : tick === intervals ? "right" : "center";
         context.fillText(time, x(index), height - 8);
-      });
+      }
 
       chartState.canvas = canvas;
       chartState.buckets = buckets;

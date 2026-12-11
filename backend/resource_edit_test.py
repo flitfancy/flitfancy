@@ -79,7 +79,9 @@ def request(environment, method, path, payload=None, token='resource-fixture-ses
     if token:
         request_headers['Authorization'] = 'Bearer ' + token
     request_headers.update(headers or {})
-    raw = None if payload is None else json.dumps(payload).encode()
+    raw = payload
+    if payload is not None and not isinstance(payload, bytes):
+        raw = json.dumps(payload).encode()
     req = urllib.request.Request(environment['base']+path, data=raw, headers=request_headers, method=method)
     try:
         response = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5)
@@ -91,7 +93,50 @@ def request(environment, method, path, payload=None, token='resource-fixture-ses
         return body
 
 
+def regress_upload_storage():
+    with fixture() as environment:
+        service = environment['service']
+        manifest = Path(service.manifest_path)
+        original = manifest.read_bytes()
+        for unreadable in (b'[', b'{}', b'[null]'):
+            manifest.write_bytes(unreadable)
+            request(environment, 'POST', '/api/resources/prepare',
+                    {'group': 'firefly', 'title': '新卡'}, expected=503)
+            assert manifest.read_bytes() == unreadable
+        manifest.write_bytes(original)
+
+        with mock.patch('flitfancy_resources.time.strftime', return_value='20261002-120000'):
+            for first_title, second_title in [('新资源一', '新资源二'), ('Same title', 'Same title')]:
+                first = service.begin_upload({'group': 'naturecraft', 'title': first_title})
+                second = service.begin_upload({'group': 'firefly', 'title': second_title})
+                assert first['id'] != second['id'], 'pending new cards each reserve an ID'
+                service.finalize_upload(first['token'])
+                service.finalize_upload(second['token'])
+            assert len(service.load_manifest()) == 6
+
+            versions = []
+            for payload in (b'first version', b'second version'):
+                upload = request(environment, 'POST', '/api/resources/prepare',
+                    {'id': first['id'], 'group': 'naturecraft', 'filename': 'sample.zip', 'size': len(payload)})
+                path = '/api/resources/upload?token=' + upload['token']
+                headers = {'Content-Type': 'application/octet-stream'}
+                if versions:
+                    before = manifest.read_bytes()
+                    folder = manifest.parent / 'files' / first['id']
+                    existing_files = set(folder.iterdir())
+                    with mock.patch.object(service, '_save_manifest', side_effect=PermissionError('fixture')):
+                        request(environment, 'POST', path, payload, headers=headers, expected=503)
+                    assert before == manifest.read_bytes() and set(folder.iterdir()) == existing_files
+                result = request(environment, 'POST', path, payload, headers=headers)
+                versions.append(result['entry']['latest'])
+            assert versions[0]['file'] != versions[1]['file']
+            for version, payload in zip(versions, (b'first version', b'second version')):
+                data = (manifest.parent / version['file']).read_bytes()
+                assert data == payload and hashlib.sha256(data).hexdigest() == version['sha256']
+
+
 def run():
+    regress_upload_storage()
     with fixture() as environment, mock.patch('flitfancy_resources.subprocess.run', side_effect=AssertionError('Editing must not invoke Git')):
         original = environment['original']
         payload = {'id':original['id'], 'title':'修改后的资料', 'group':'flitfancy',

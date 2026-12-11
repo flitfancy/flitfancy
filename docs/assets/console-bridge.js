@@ -14,6 +14,8 @@
     const field = name => root.querySelector('[data-bridge="'+name+'"]');
     const canUse = () => opts.isServerOnline() && opts.isAdmin();
     let config = null, task = null, file = null, busy = false, loading = false, generation = 0, pause = false, started = false, selectionVersion = 0, batch = null, scanning = false;
+    let uploadController = null;
+    let hashJob = null;
     const post = (route, data) => opts.request('/api/bridge/'+route, {method:"POST", body:JSON.stringify(data || {})});
     const valid = epoch => epoch === generation && canUse();
     const note = message => { field("message").textContent = message || ""; };
@@ -59,6 +61,10 @@
       renderBatch();
     }
 
+    function renderReceive(bytes) {
+      field("receive").value = task.size ? bytes/task.size : (task.state === "succeeded" ? 1 : 0);
+      field("receive-text").textContent = sizeText(bytes)+" / "+sizeText(task.size);
+    }
     function renderTask() {
       field("job").hidden = !task;
       if (!task) return;
@@ -67,9 +73,8 @@
       field("job-name").textContent = task.kind === "connection" ? "NAS 连接测试" : task.kind === "directories" ? "准备文件夹结构" : task.kind === "batch" ? task.folder_root+" · "+task.file_count+" 个文件" : task.path;
       field("phase").textContent = names[task.state] || task.state;
       const done = task.state === "succeeded";
-      field("receive").value = task.size ? task.received_bytes/task.size : (done ? 1 : 0);
+      renderReceive(task.received_bytes);
       field("store").value = task.size ? task.sent_bytes/task.size : (done ? 1 : 0);
-      field("receive-text").textContent = sizeText(task.received_bytes)+" / "+sizeText(task.size);
       field("store-text").textContent = done ? "校验通过" : sizeText(task.sent_bytes)+" / "+sizeText(task.size);
       field("meters").hidden = !["transfer","batch"].includes(task.kind);
       renderBatch();
@@ -86,6 +91,9 @@
     }
     function clearPrivate() {
       generation++; selectionVersion++; pause=true; busy=false; loading=false; file=null; task=null; config=null; batch=null; scanning=false;
+      uploadController?.abort();
+      uploadController=null;
+      clearHashJob();
       configReadAt=0;
       field("body").hidden=true; field("locked").hidden=false;
       field("file").value=""; field("folder").value=""; field("path").value="";
@@ -141,6 +149,7 @@
     }
     function rejectSelection(message) {
       selectionVersion++; file=null; batch=null;
+      clearHashJob();
       field("file").value="";
       field("selected").textContent="";
       if (!active(task)) field("path").value="";
@@ -177,6 +186,7 @@
         batch=null;file=selected.files[0].file;
         field("selected").textContent=file.name+" · "+sizeText(file.size);
         if (!active(task)) {task=null;field("path").value=file.name;}
+        prepareHash(file);
         note("");
       }
       field("job").hidden=!task;controls();
@@ -184,6 +194,7 @@
     async function select(work) {
       if (!canUse() || busy || !config?.configured || (batch?.started && !batchFinished()) || (active(task) && task.state!=="receiving" && !task.retryable)) return;
       const epoch=generation, selection=++selectionVersion;
+      clearHashJob();
       scanning=true;pause=false;controls();note("正在读取文件和目录…");
       const cancelled=()=>!valid(epoch) || selection!==selectionVersion || pause;
       try {
@@ -196,6 +207,24 @@
         if (valid(epoch)) controls();
       }
     }
+    function clearHashJob() {
+      hashJob?.controller?.abort();
+      hashJob=null;
+    }
+    function prepareHash(selected) {
+      if (hashJob?.file===selected) return hashJob;
+      clearHashJob();
+      const controller=typeof AbortController==="function" ? new AbortController() : null;
+      const job={file:selected,controller,bytes:0,report:null};
+      hashJob=job;
+      job.result=global.FlitFancyBridgeHash.fileHash(selected,bytes=>{
+        job.bytes=bytes;
+        job.report?.(bytes);
+      },()=>hashJob!==job || !canUse(),controller?.signal).then(
+        sha=>({sha}),error=>({error}),
+      );
+      return job;
+    }
     async function uploadFile(epoch, target, reuse=false) {
       if (task?.state==="succeeded" && task.kind==="transfer" && task.path===target) return;
       if (task?.retryable) {
@@ -206,11 +235,19 @@
       const selected=file;
       if (!selected) throw new Error("请先选择文件。");
       global.FlitFancyBridgeFiles.validatePath(target);
-      note("正在准备文件…");
-      const sha=await global.FlitFancyBridgeHash.fileHash(selected, bytes => {
-        if (valid(epoch)) note("正在准备文件 · "+Math.round(bytes/Math.max(1,selected.size)*100)+"%");
-      }, () => !valid(epoch) || pause);
-      if (!valid(epoch) || pause) return;
+      const job=prepareHash(selected);
+      job.report=bytes=>{
+        if (valid(epoch) && !pause) note("正在准备文件 · "+Math.round(bytes/Math.max(1,selected.size)*100)+"%");
+      };
+      job.report(job.bytes);
+      const {sha,error}=await job.result;
+      job.report=null;
+      if (!valid(epoch)) return;
+      if (pause) { note("已暂停文件准备"); return; }
+      if (error) {
+        clearHashJob();
+        throw error;
+      }
       if (task?.state === "receiving") {
         if (task.size !== selected.size || task.sha256 !== sha) throw new Error("选择的文件与未完成任务不同，请重新选择或取消任务。");
       } else {
@@ -220,30 +257,76 @@
       }
       await sendPayload(epoch,selected);
     }
-    async function sendPayload(epoch, selected) {
-      const chunk=Math.min(config.chunk_bytes,256*1024);
-      while (task.received_bytes < selected.size) {
-        if (!valid(epoch) || pause) break;
-        const offset=task.received_bytes;
-        try {
-          const result=await opts.request('/api/bridge/transfers/chunk?id='+encodeURIComponent(task.id)+'&offset='+offset, {
-            method:"POST",headers:{"Content-Type":"application/octet-stream"},body:selected.slice(offset,offset+chunk),
-          });
-          if (!valid(epoch)) return;
-          task=result;
-        } catch (error) {
-          // A response can be lost after the server accepted a chunk. Read its acknowledged offset.
-          if (!valid(epoch)) return;
-          const current=await opts.request('/api/bridge/transfers?id='+encodeURIComponent(task.id));
-          if (!valid(epoch)) return;
-          task=current; renderTask();
-          throw new Error("上传已暂停，点击“继续上传”从已接收的位置继续。");
+    async function sendParallel(epoch, selected, send) {
+      const chunk=config.chunk_bytes;
+      const windowSize=config.upload_window;
+      while (valid(epoch) && !pause && task.received_bytes < selected.size) {
+        const start=task.received_bytes;
+        const limit=Math.min(selected.size,(Math.floor(start/chunk)+windowSize)*chunk);
+        const requests=[];
+        let offset=start;
+        while (offset<limit) {
+          const end=Math.min(selected.size,(Math.floor(offset/chunk)+1)*chunk);
+          if (task.received_parts?.[offset] !== end-offset) requests.push(send('part',offset,end));
+          offset=end;
         }
-        renderTask(); note("正在接收文件，请保持网页打开。");
+        const results=await Promise.allSettled(requests);
+        if (!valid(epoch)) return;
+        const failed=results.find(result=>result.status==='rejected');
+        if (failed) throw failed.reason;
+        // As the range map drains, the newest acknowledgement has the largest contiguous offset.
+        for (const {value} of results) if (value.received_bytes>task.received_bytes) task=value;
+        if (task.received_bytes<=start) throw new Error("接收偏移未推进");
+        renderTask();
+      }
+    }
+    async function readUpload(epoch, id, fast) {
+      const current=await opts.request('/api/bridge/transfers?id='+encodeURIComponent(id)+(fast ? '&wait_ms=5000' : ''));
+      if (valid(epoch)) { task=current; renderTask(); }
+    }
+    async function sendPayload(epoch, selected) {
+      const id=task.id, mode=config.upload_mode;
+      const fast=mode==='stream' || mode==='parallel';
+      const controller=fast ? new AbortController() : null;
+      uploadController=controller;
+      const send=(method,offset,end,onUploadProgress)=>opts.request('/api/bridge/transfers/'+method+'?id='+encodeURIComponent(id)+'&offset='+offset,{
+        method:"POST",headers:{"Content-Type":"application/octet-stream"},body:selected.slice(offset,end),
+        ...(fast ? {upload:true,signal:controller.signal,onUploadProgress} : {}),
+      });
+      try {
+        if (task.uploading) await readUpload(epoch,id,fast);
+        if (!valid(epoch)) return;
+        if (task.uploading) throw new Error("上一请求正在保存接收进度");
+        if (!pause && task.received_bytes < selected.size) {
+          note("正在接收文件，请保持网页打开。");
+          if (mode==='stream') {
+            const offset=task.received_bytes;
+            const result=await send('stream',offset,selected.size,loaded=>{
+              if (valid(epoch) && !pause) renderReceive(offset+loaded);
+            });
+            if (valid(epoch)) { task=result; renderTask(); }
+          } else if (mode==='parallel') {
+            await sendParallel(epoch,selected,send);
+          } else {
+            const chunk=Math.min(config.chunk_bytes,256*1024);
+            while (valid(epoch) && !pause && task.received_bytes < selected.size) {
+              const offset=task.received_bytes;
+              const result=await send('chunk',offset,offset+chunk);
+              if (valid(epoch)) { task=result; renderTask(); }
+            }
+          }
+        }
+      } catch (error) {
+        // A connection may end after data was saved. Reconcile with the server's checkpoints.
+        if (!valid(epoch)) return;
+        await readUpload(epoch,id,fast);
+        if (valid(epoch) && !pause) throw new Error("上传已暂停，点击“继续上传”从已接收的位置继续。");
+      } finally {
+        if (uploadController===controller) uploadController=null;
       }
       if (!valid(epoch)) return;
       if (pause) { note("已暂停，稍后可以继续上传。"); return; }
-      const result=await post('transfers/commit',{id:task.id});
+      const result=await post('transfers/commit',{id});
       if (valid(epoch)) { task=result; renderTask(); }
     }
     function smallGroup(start) {
@@ -386,7 +469,12 @@
       field("drop").addEventListener("dragover",event=>event.preventDefault());
       field("drop").addEventListener("drop",event=>{event.preventDefault();return select((cancelled,onProgress)=>global.FlitFancyBridgeFiles.fromDrop(event.dataTransfer,cancelled,onProgress));});
       field("send").addEventListener("click",()=>action(upload));
-      field("pause").addEventListener("click",()=>{pause=true;if(scanning){selectionVersion++;scanning=false;note("已停止读取文件夹。");}controls();});
+      field("pause").addEventListener("click",()=>{
+        pause=true;uploadController?.abort();
+        if (hashJob?.report) clearHashJob();
+        if (scanning) {selectionVersion++;scanning=false;note("已停止读取文件夹。");}
+        controls();
+      });
       field("refresh").addEventListener("click",refresh);
       field("test").addEventListener("click",()=>action(async epoch=>{
         const result=await post('test');if(valid(epoch)){task=result;renderTask();}
@@ -397,7 +485,7 @@
           if (!valid(epoch)) return;
           task=result;
         }
-        batch=null;file=null;field("file").value="";field("folder").value="";field("selected").textContent="";
+        batch=null;file=null;clearHashJob();field("file").value="";field("folder").value="";field("selected").textContent="";
         renderTask();renderBatch();note("已取消剩余任务，NAS 中已完成的文件会保留。");
       }));
     }

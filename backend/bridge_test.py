@@ -1,9 +1,11 @@
 """Bridge API contract and transfer integrity, using temporary local storage only."""
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import tempfile
 import threading
@@ -12,6 +14,7 @@ import urllib.error
 import urllib.request
 from dataclasses import fields
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from flitfancy_bridge import BridgeService, BridgeError, SMBStorage, relative_path, CHUNK_BYTES
 from flitfancy_http import HttpDependencies, create_handler
@@ -126,6 +129,17 @@ def run():
         assert config['nas_bridge']['password'] == 'fixture-only'
         assert wait(service, service.test_connection())['state'] == 'succeeded'
         assert list(storage.root.iterdir()) == []
+
+        body = b'kept for retry'
+        retry = service.begin({'path': 'retry-after-save.txt', 'size': len(body),
+                               'sha256': hashlib.sha256(body).hexdigest()})
+        service.chunk(retry['id'], 0, len(body), io.BytesIO(body))
+        with patch.object(service, '_save', side_effect=OSError('temporary disk failure')):
+            rejected(lambda: service.commit(retry['id']), 503)
+        assert service.status(retry['id'])['state'] == 'receiving'
+        assert service._part(retry['id']).read_bytes() == body
+        assert wait(service, service.commit(retry['id']))['state'] == 'succeeded'
+        assert storage.target('retry-after-save.txt').read_bytes() == body
 
         def begin(path, body, sha=None):
             return service.begin({'path': path, 'size': len(body), 'sha256': sha or hashlib.sha256(body).hexdigest()})
@@ -281,6 +295,96 @@ def run():
             for value in ('-1', '5001', 'invalid'):
                 assert request('/api/bridge/transfers?id='+task['id']+'&wait_ms='+value)[0] == 400
             assert request('/api/bridge/transfers?id='+task['id']+'&wait_ms=2000', token=False)[0] == 401
+            assert data['upload_mode'] == 'stream' and data['upload_window'] == 4
+            tunnel = {'Host': 'console.flitfancy.com', 'CF-Connecting-IP': '198.51.100.10',
+                      'X-FlitFancy-Direct-IP': '192.168.1.10'}
+            assert request('/api/bridge/config', headers=tunnel)[2]['upload_mode'] == 'parallel'
+            assert request('/api/bridge/config', headers={'Host': tunnel['Host'],
+                           'X-FlitFancy-Direct-IP': '192.168.1.10'})[2]['upload_mode'] == 'parallel'
+
+            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, source_address=('127.0.0.2', 0), timeout=5)
+            try:
+                conn.request('GET', '/api/bridge/config', headers={'Authorization': 'Bearer test-password-bridge',
+                             'Host': tunnel['Host'], 'X-FlitFancy-Direct-IP': '192.168.1.10'})
+                with conn.getresponse() as response:
+                    assert response.status == 200 and json.load(response)['upload_mode'] == 'stream'
+            finally:
+                conn.close()
+
+            def begin_http(path, payload):
+                code, _, transfer = request('/api/bridge/transfers', {'path': path, 'size': len(payload),
+                                             'sha256': hashlib.sha256(payload).hexdigest()})
+                assert code == 200
+                return transfer['id']
+
+            def partial_post(route, length, piece, headers=None):
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                connection.request('POST', route, body=piece, headers={'Authorization': 'Bearer test-password-bridge',
+                                   'Content-Length': str(length), **(headers or {})})
+                return connection
+
+            payload = os.urandom(CHUNK_BYTES + 17)
+            stream_id = begin_http('stream.bin', payload)
+            status_url = '/api/bridge/transfers?id='+stream_id
+            stream_url = '/api/bridge/transfers/stream?id='+stream_id+'&offset='
+            assert request(stream_url+'0', raw=b'', token=False)[0] == 401
+            assert request(stream_url+'0', raw=b'', headers=tunnel)[0] == 403
+            assert request(stream_url+'0', raw=b'', headers={'Sec-Fetch-Site': 'cross-site'})[0] == 403
+            prefix = 1024 * 1024 + 39
+            conn = partial_post(stream_url+'0', len(payload), payload[:prefix])
+            try:
+                conn.sock.shutdown(socket.SHUT_WR)
+                with conn.getresponse() as response:
+                    assert response.status == 400
+            finally:
+                conn.close()
+            assert request(status_url)[2]['received_bytes'] == prefix
+            assert request(stream_url+str(prefix), raw=payload[prefix:])[2]['received_bytes'] == len(payload)
+            assert request('/api/bridge/transfers/commit', {'id': stream_id})[0] == 202
+            assert wait(service, {'id': stream_id})['state'] == 'succeeded'
+            assert storage.target('stream.bin').read_bytes() == payload
+
+            payload = os.urandom(2 * CHUNK_BYTES + 17)
+            part_id = begin_http('parallel.bin', payload)
+            status_url = '/api/bridge/transfers?id='+part_id
+            part_url = '/api/bridge/transfers/part?id='+part_id+'&offset='
+            # Start on the direct route, then resume over WAN at an unaligned offset.
+            prefix = 19
+            conn = partial_post('/api/bridge/transfers/stream?id='+part_id+'&offset=0', len(payload), payload[:prefix])
+            try:
+                conn.sock.shutdown(socket.SHUT_WR)
+                with conn.getresponse() as response:
+                    assert response.status == 400
+            finally:
+                conn.close()
+            # Keep the first body open while the later part is stored. A stalled
+            # socket must not block status, the later write, or admission checks.
+            conn = partial_post(part_url+str(prefix), CHUNK_BYTES-prefix, payload[prefix:prefix+7], tunnel)
+            try:
+                deadline = time.monotonic() + 2
+                while not request(status_url)[2]['uploading']:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert request('/api/bridge/transfers/cancel', {'id': part_id})[0] == 409
+                code, _, later = request(part_url+str(CHUNK_BYTES), raw=payload[CHUNK_BYTES:2*CHUNK_BYTES], headers=tunnel)
+                assert code == 200 and later['received_bytes'] == prefix
+                assert later['received_parts'] == {str(CHUNK_BYTES): CHUNK_BYTES}
+                assert request('/api/bridge/transfers/commit', {'id': part_id})[0] == 409
+                conn.sock.shutdown(socket.SHUT_WR)
+                with conn.getresponse() as response:
+                    assert response.status == 400
+            finally:
+                conn.close()
+            # A response-lost retry is idempotent. Filling the gap advances the
+            # prefix through the previously acknowledged part.
+            assert request(part_url+str(CHUNK_BYTES), raw=b'!' * CHUNK_BYTES, headers=tunnel)[0] == 200
+            code, _, filled = request(part_url+str(prefix), raw=payload[prefix:CHUNK_BYTES], headers=tunnel)
+            assert code == 200 and filled['received_bytes'] == 2 * CHUNK_BYTES and not filled['received_parts']
+            assert request('/api/bridge/transfers/stream?id='+part_id+'&offset='+str(2*CHUNK_BYTES),
+                           raw=payload[2*CHUNK_BYTES:])[2]['received_bytes'] == len(payload)
+            assert request('/api/bridge/transfers/commit', {'id': part_id})[0] == 202
+            assert wait(service, {'id': part_id})['state'] == 'succeeded'
+            assert storage.target('parallel.bin').read_bytes() == payload
             # A real HTTP long poll wakes when the worker finishes, without
             # blocking ordinary status requests or waiting out the full timeout.
             entered, release, waiting = threading.Event(), threading.Event(), threading.Event()

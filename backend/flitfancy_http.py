@@ -10,17 +10,22 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler
+from flitfancy_core import LocalConfigError
 from flitfancy_launcher import LauncherError
-from flitfancy_bridge import BridgeError
+from flitfancy_bridge import BridgeError, LAN_NETWORKS, UPLOAD_WINDOW
 from flitfancy_activity import ActivityError
 from flitfancy_refresh import RefreshRegistry
 from flitfancy_collectors import CollectorError
+from flitfancy_flitime import FlitimeError
 from flitfancy_storage import latest_sensor_rows
 from flitfancy_openai import OpenAIError, ask_openai, bootstrap_secret_manager, public_status, save_gateway_config, model_catalog, model_usage
 from flitfancy_model_history import ModelHistoryError
+from flitfancy_web_attachments import WebDialogueAttachments
 
 # Every API requires an administrator unless its exact method/path is listed
 # here. These exceptions apply only to verified loopback clients and Hosts;
@@ -77,12 +82,15 @@ class HttpDependencies:
     collector_service: object = None
     consultation_service: object = None
     model_history_service: object = None
+    flitime_service: object = None
+    tianxin_turns: object = None
 
 
 def create_handler(app):
     """创建只可访问已声明领域能力的请求处理器。"""
     audio_service = app.audio_service
     sensor_device_service = app.sensor_device_service
+    flitime_service = app.flitime_service
     collector_service = app.collector_service
     consultation_service = app.consultation_service
     model_history_service = app.model_history_service
@@ -168,9 +176,9 @@ def create_handler(app):
                 return None
             return self.rfile.read(length)
 
-        def _json_body(self):
+        def _json_body(self, limit=1_000_000):
             """读取并解析 JSON 请求体；失败时已发送 400 并返回 None。"""
-            body = self._read_body()
+            body = self._read_body(limit=limit)
             if not body:
                 self._send(400, {"error": "empty body"})
                 return None
@@ -238,8 +246,18 @@ def create_handler(app):
                     return
             if not self._api_guard('POST', parsed.path):
                 return
-            if parsed.path.startswith("/api/collectors/"):
+            try:
+                self._api_post(parsed)
+            except LocalConfigError as exc:
+                self._send(503, {"ok": False, "error": str(exc)})
+
+        def _api_post(self, parsed):
+            if parsed.path in ("/api/workbench/ascrn", "/api/workbench/ascrn/releases"):
+                self._api_workbench_ascrn("POST", parsed.path.endswith("/releases"))
+            elif parsed.path.startswith("/api/collectors/"):
                 self._api_collectors_post(parsed.path)
+            elif parsed.path.startswith("/api/flitime/"):
+                self._api_flitime(parsed.path, parsed.query, "POST")
             elif parsed.path.startswith("/api/bridge/"):
                 self._api_bridge_post(parsed.path, parsed.query)
             elif parsed.path.startswith("/api/launcher/"):
@@ -294,6 +312,8 @@ def create_handler(app):
                 self._api_resource_publish()
             elif parsed.path == "/api/audio/control":
                 self._api_audio_control()
+            elif parsed.path == "/api/audio/music":
+                self._api_audio_music()
             elif parsed.path == "/api/dialogue/messages":
                 self._api_dialogue_message()
             elif parsed.path == "/api/dialogue/conversations":
@@ -324,8 +344,32 @@ def create_handler(app):
             local_ip = client in ("127.0.0.1", "::1")
             return not (local_host and local_ip)
 
+        def _gateway_client_ip(self):
+            # Only Caddy dials the loopback backend from 127.0.0.2. The public
+            # tunnel uses the normal loopback source and cannot assert this header.
+            if self.client_address[0] != "127.0.0.2" or "CF-Connecting-IP" in self.headers:
+                return None
+            forwarded = self.headers.get_all("X-FlitFancy-Direct-IP", [])
+            if len(forwarded) != 1:
+                return None
+            try:
+                address = ipaddress.ip_address(forwarded[0])
+            except ValueError:
+                return None
+            if address.is_loopback or any(address in network for network in LAN_NETWORKS):
+                return address.compressed
+            return None
+
+        def _bridge_stream_allowed(self):
+            return self._gateway_client_ip() is not None or (
+                not self._is_remote() and "CF-Connecting-IP" not in self.headers and "CF-Ray" not in self.headers
+            )
+
         def _login_client_ip(self):
             """隧道请求按 Cloudflare 注入的真实访客 IP 分别计算登录失败次数。"""
+            direct = self._gateway_client_ip()
+            if direct is not None:
+                return direct
             peer = self.client_address[0]
             try:
                 peer_is_loopback = ipaddress.ip_address(peer).is_loopback
@@ -396,14 +440,28 @@ def create_handler(app):
             self._send(200, body, MIME.get(ext, "application/octet-stream"))
 
         def _api_get(self, path, query=""):
-            if path == '/api/collectors':
+            if path in ("/api/workbench/ascrn", "/api/workbench/ascrn/releases"):
+                self._api_workbench_ascrn("GET", path.endswith("/releases"))
+            elif path == '/api/collectors':
                 self._send(200, collector_service.list_devices())
             elif path == '/api/admin/session':
                 self._send(200, {"ok": True})
+            elif path == '/api/tianxin/turn':
+                seq = urllib.parse.parse_qs(query).get("seq", [None])[0]
+                if seq is not None and (not re.fullmatch(r"[1-9][0-9]{0,18}", seq) or int(seq) > 2**63 - 1):
+                    self._send(400, {"ok": False, "error": "回合编号无效。"})
+                elif app.tianxin_turns is None:
+                    self._send(503, {"ok": False, "error": "天心记录暂不可用。"})
+                else:
+                    try:
+                        result = app.tianxin_turns.read(int(seq) if seq is not None else None)
+                        self._send(200, {"ok": True, **result})
+                    except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, AttributeError):
+                        self._send(503, {"ok": False, "error": "天心记录暂不可用。"})
             elif path in ('/api/openai/status', '/api/model-gateway/status'):
                 try:
                     provider = (urllib.parse.parse_qs(query).get("provider") or [None])[0]
-                    self._send(200, {"ok": True, **public_status(_read_local_cfg(), provider=provider), "local_model_ui_version": 2})
+                    self._send(200, {"ok": True, **public_status(_read_local_cfg(), provider=provider), "local_model_ui_version": 2, "local_attachment_version": 1})
                 except OpenAIError as exc:
                     self._send(exc.status, {"ok": False, "error": str(exc), "code": exc.code})
             elif path in ('/api/model-gateway/catalog', '/api/model-gateway/usage'):
@@ -424,12 +482,41 @@ def create_handler(app):
                         self._send(200, {"ok": True, "events": consultation_service.list_events(int(after))})
                     except (OSError, sqlite3.Error, ValueError):
                         self._send(503, {"ok": False, "error": "咨询记录暂不可用。"})
+            elif path.startswith('/api/consultations/'):
+                match = re.fullmatch(r"/api/consultations/([^/]+)/attachments/([^/]+)", path)
+                if not match or consultation_service is None:
+                    self._send(404, {"ok": False, "error": "未找到附件。"})
+                else:
+                    try:
+                        self._send(200, {"ok": True, "attachment": consultation_service.get_attachment(match.group(1), match.group(2))})
+                    except (FileNotFoundError, ValueError):
+                        self._send(404, {"ok": False, "error": "未找到附件。"})
+                    except (OSError, sqlite3.Error):
+                        self._send(503, {"ok": False, "error": "附件暂不可用。"})
+            elif path.startswith('/api/dialogue/attachments/'):
+                match = re.fullmatch(r"/api/dialogue/attachments/([^/]+)(?:/([^/]+))?", path)
+                conversation = (urllib.parse.parse_qs(query).get("conversation_id") or [""])[0]
+                if not match or not conversation or len(conversation) > 128:
+                    self._send(404, {"ok": False, "error": "未找到附件。"})
+                else:
+                    try:
+                        store = WebDialogueAttachments()
+                        if match.group(2):
+                            self._send(200, {"ok": True, "attachment": store.get(match.group(1), match.group(2), conversation)})
+                        else:
+                            self._send(200, {"ok": True, "attachments": store.metadata(match.group(1), conversation)})
+                    except (FileNotFoundError, ValueError):
+                        self._send(404, {"ok": False, "error": "未找到附件。"})
+                    except (OSError, sqlite3.Error):
+                        self._send(503, {"ok": False, "error": "附件暂不可用。"})
             elif path == '/api/model-gateway/conversations' or path.startswith('/api/model-gateway/conversations/'):
                 self._api_model_history_get(path, query)
             elif path == '/api/refresh/status':
                 self._send(200, refresh_registry.snapshot())
             elif path.startswith('/api/activity/'):
                 self._api_activity_get(path, query)
+            elif path.startswith("/api/flitime/"):
+                self._api_flitime(path, query, "GET")
             elif path.startswith("/api/bridge/"):
                 self._api_bridge_get(path, query)
             elif path == "/api/launcher":
@@ -472,7 +559,12 @@ def create_handler(app):
                 params = urllib.parse.parse_qs(query)
                 self._api_audio_recording((params.get("name") or [""])[0])
             elif path == "/api/resources":
-                self._send(200, {"resources": resource_service.list_resources()})
+                try:
+                    resources = resource_service.list_resources()
+                except OSError:
+                    self._send(503, {"ok": False, "error": "资源清单暂时无法读取"})
+                    return
+                self._send(200, {"resources": resources})
             elif path == "/api/sensors/device":
                 self._send(200, sensor_device_service.status())
             elif path == "/api/sensors/heart-rate":
@@ -613,34 +705,35 @@ def create_handler(app):
                 self._send(400, {"error": "empty body"})
                 return
             text = body.decode("utf-8", errors="replace").strip()
-            count = 0
-            saved_rows = []
-            board = (self.headers.get("X-Firefly-Board") or "").strip()[:80]
-            con = db()
-            if text.startswith("{"):
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type == "application/json" or text.startswith(("{", "[")):
                 try:
-                    data = json.loads(text)
+                    data = json.loads(body)
                 except ValueError:
-                    con.close()
                     self._send(400, {"error": "bad json"})
                     return
                 rows = data if isinstance(data, list) else [data]
-                for row in rows:
-                    saved = ingest_json(row, board=board or None, con=con)
-                    if saved:
-                        saved_rows.append(saved)
-                        count += 1
+                if any(not isinstance(row, dict) for row in rows):
+                    self._send(400, {"error": "sensor rows must be JSON objects"})
+                    return
+                ingest = ingest_json
             else:
-                for line in text.splitlines():
-                    saved = ingest_csv_line(line, board=board or None, con=con)
+                rows = text.splitlines()
+                ingest = ingest_csv_line
+            board = (self.headers.get("X-Firefly-Board") or "").strip()[:80] or None
+            saved_rows = []
+            with closing(db()) as con, con:
+                for row in rows:
+                    saved = ingest(row, board=board, con=con)
                     if saved:
                         saved_rows.append(saved)
-                        count += 1
-            con.commit()
-            con.close()
+                    elif ingest is ingest_json:
+                        con.rollback()
+                        self._send(400, {"error": "sensor row is missing channel or sensor"})
+                        return
             maybe_prune_sensor_history()
             queue_public_sensor_sync(saved_rows)
-            self._send(200, {"ok": True, "ingested": count})
+            self._send(200, {"ok": True, "ingested": len(saved_rows)})
 
         def _api_command(self):
             data = self._json_body()
@@ -1011,6 +1104,8 @@ def create_handler(app):
                     result = bridge_service.status()
                 elif path == "/api/bridge/config":
                     result = bridge_service.config()
+                    result.update(upload_mode="stream" if self._bridge_stream_allowed() else "parallel",
+                                  upload_window=UPLOAD_WINDOW)
                 elif path == "/api/bridge/transfers":
                     try:
                         wait_ms = int(params.get("wait_ms", ["0"])[0])
@@ -1027,16 +1122,21 @@ def create_handler(app):
 
         def _api_bridge_post(self, path, query):
             try:
-                if path == "/api/bridge/transfers/chunk":
-                    if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
-                        raise BridgeError("分块请求必须提供唯一的 Content-Length")
+                if path in ("/api/bridge/transfers/chunk", "/api/bridge/transfers/part", "/api/bridge/transfers/stream"):
+                    method = path.rsplit("/", 1)[-1]
+                    if method == "stream" and not self._bridge_stream_allowed():
+                        raise BridgeError("请从本机或局域网直连入口使用流式上传", 403)
+                    lengths = self.headers.get_all("Content-Length", [])
+                    if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,11}", lengths[0]):
+                        raise BridgeError("二进制上传必须提供唯一的 Content-Length")
                     params = urllib.parse.parse_qs(query)
                     try:
-                        length = int(self.headers.get("Content-Length", ""))
                         offset = int(params.get("offset", [""])[0])
                     except ValueError:
-                        raise BridgeError("分块长度或偏移无效") from None
-                    result = bridge_service.chunk(params.get("id", [""])[0], offset, length, self.rfile)
+                        raise BridgeError("上传偏移无效") from None
+                    receive = {"chunk": bridge_service.chunk, "part": bridge_service.upload_part,
+                               "stream": bridge_service.upload_stream}[method]
+                    result = receive(params.get("id", [""])[0], offset, int(lengths[0]), self.rfile)
                 else:
                     data = self._json_body()
                     if data is None:
@@ -1105,19 +1205,21 @@ def create_handler(app):
             data = self._json_body()
             if data is None:
                 return
-            cfg = _read_local_cfg()
-            # 两种负载：{"content": "…"} 追加一条（页脚快速入口，向后兼容）；
-            # {"reflections": ["…"]} 整表替换（编辑器列表保存，含清空）。
-            # 两种都过同一 normalize 源头规则：去空/去重/截 120 字。
+            # 整表替换沿用列表编辑器的契约。单条追加需要原子读改写。
             if isinstance(data.get("reflections"), list):
                 rows = normalize_reflections(data["reflections"])
+                ai_config_save({"reflections": rows})
             else:
                 text = str(data.get("content") or "").strip()[:120]
                 if not text:
                     self._send(400, {"error": "随笔内容不能为空"})
                     return
-                rows = normalize_reflections((cfg.get("reflections") or []) + [text])
-            ai_config_save({"reflections": rows})
+                cfg = ai_config_save(lambda current: {
+                    "reflections": normalize_reflections(
+                        normalize_reflections(current.get("reflections")) + [text]
+                    ),
+                })
+                rows = cfg["reflections"]
             ok, note = sync_public_config({"reflections": rows})
             self._send(201, {
                 "ok": True,
@@ -1151,6 +1253,10 @@ def create_handler(app):
                 return
             params = urllib.parse.parse_qs(query)
             try:
+                attachment = re.fullmatch(r"/api/model-gateway/conversations/([^/]+)/attachments/([^/]+)", path)
+                if attachment:
+                    self._send(200, {"ok": True, "attachment": model_history_service.get_attachment(attachment.group(1), attachment.group(2))})
+                    return
                 def number(name, default=None):
                     value = (params.get(name) or [None])[0]
                     if value is None:
@@ -1171,7 +1277,7 @@ def create_handler(app):
                 self._send(503, {"ok": False, "error": "对话历史暂不可用。"})
 
         def _api_model_history_post(self, path):
-            data = self._json_body()
+            data = self._json_body(limit=14 * 1024 * 1024 if path.endswith("/turns") else 1_000_000)
             if data is None:
                 return
             if model_history_service is None:
@@ -1186,7 +1292,8 @@ def create_handler(app):
                     self._send(404, {"ok": False, "error": "未找到该接口。"})
                     return
                 result = model_history_service.send(match.group(1), data.get("request_id"), data.get("text"), data.get("profile_id"),
-                    provider=data.get("provider"), model=data.get("model"), effort=data.get("effort"), context_policy=data.get("context_policy"))
+                    provider=data.get("provider"), model=data.get("model"), effort=data.get("effort"), context_policy=data.get("context_policy"),
+                    attachments=data.get("attachments"), image_generation=data.get("image_generation"))
                 self._send(202 if result["state"] == "pending" else 200, {"ok": True, **result})
             except (ModelHistoryError, OpenAIError) as exc:
                 self._send(exc.status, {"ok": False, "error": str(exc), "code": exc.code})
@@ -1276,6 +1383,36 @@ def create_handler(app):
                 return
             self._send(200, {"ok": True, "reply": reply})
 
+        def _api_workbench_ascrn(self, method, releases):
+            endpoint = "/api/mobile-release" if releases else "/api/mobile-release/online"
+            body = None
+            if method == "POST":
+                data = self._json_body()
+                if data is None:
+                    return
+                field = "filename" if releases else "online"
+                value = data.get(field)
+                if not isinstance(value, str if releases else bool):
+                    self._send(400, {"error": "请选择安装包。" if releases else "请选择 ASCRN 在线状态。"})
+                    return
+                body = json.dumps({field: value})
+            try:
+                with closing(HTTPConnection("127.0.0.1", 8742, timeout=4)) as connection:
+                    connection.request(method, endpoint, body, headers={"Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    payload = json.loads(response.read(65536))
+                    if response.status >= 400:
+                        self._send(response.status, {"error": payload.get("error", "ASCRN 操作未完成。")})
+                        return
+                    if releases:
+                        payload = {key: payload.get(key) for key in ("release", "candidates", "ready", "publish")}
+                    elif not isinstance(payload.get("online"), bool):
+                        raise ValueError("ASCRN response format")
+            except (OSError, HTTPException, AttributeError, TypeError, ValueError):
+                self._send(503, {"error": "暂时连不上 ASCRN，请检查本机服务。"})
+                return
+            self._send(response.status, payload)
+
         def _admin_token_from_request(self):
             auth = self.headers.get("Authorization") or ""
             if auth.lower().startswith("bearer "):
@@ -1357,16 +1494,14 @@ def create_handler(app):
             except ValueError as exc:
                 self._send(400, {"ok": False, "error": str(exc)})
                 return
+            except OSError:
+                self._send(503, {"ok": False, "error": "资源清单或暂存目录暂不可用"})
+                return
             self._send(200, {"ok": True, **result})
 
         def _api_resource_upload(self):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             token = (query.get("token") or [""])[0].strip()
-            try:
-                target, meta = resource_service.upload_target(token)
-            except ValueError as exc:
-                self._send(400, {"ok": False, "error": str(exc)})
-                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -1375,38 +1510,33 @@ def create_handler(app):
             if length < 0 or length > 500 * 1024 * 1024:
                 self._send(400, {"ok": False, "error": "文件超出 500MB 上限"})
                 return
-            # 大文件上传需要远超 do_POST 默认值（10s）的传输时间
             try:
-                self.connection.settimeout(600)
-            except OSError:
-                pass
-            received = 0
+                target, meta = resource_service.upload_target(token)
+            except ValueError as exc:
+                self._send(400, {"ok": False, "error": str(exc)})
+                return
             try:
+                if length != meta["size"]:
+                    raise ValueError("文件长度与准备上传时声明的长度不一致")
                 if target:
-                    os.makedirs(os.path.dirname(target), exist_ok=True)
-                    with open(target, "wb") as f:
+                    self.connection.settimeout(600)
+                    received = 0
+                    with open(target, "wb") as output:
                         while received < length:
                             chunk = self.rfile.read(min(1024 * 1024, length - received))
                             if not chunk:
-                                break
-                            f.write(chunk)
+                                raise ValueError("传输不完整：%d/%d" % (received, length))
+                            output.write(chunk)
                             received += len(chunk)
-                else:
-                    while received < length:
-                        received += len(self.rfile.read(min(1024 * 1024, length - received)))
-            except OSError as exc:
-                self._send(400, {"ok": False, "error": "接收文件失败：" + str(exc)})
-                return
-            if length and received < length:
-                resource_service.discard_pending(token)
-                self._send(400, {"ok": False,
-                                 "error": "传输不完整：%d/%d" % (received, length)})
-                return
-            try:
                 entry = resource_service.finalize_upload(token)
             except ValueError as exc:
                 self._send(400, {"ok": False, "error": str(exc)})
                 return
+            except OSError:
+                self._send(503, {"ok": False, "error": "资源暂时无法保存，请重试"})
+                return
+            finally:
+                resource_service.release_upload(token)
             self._send(200, {"ok": True, "entry": entry})
 
         def _api_resource_delete(self):
@@ -1418,6 +1548,9 @@ def create_handler(app):
                 removed = resource_service.delete_card(res_id)
             except ValueError as exc:
                 self._send(400, {"ok": False, "error": str(exc)})
+                return
+            except OSError:
+                self._send(503, {"ok": False, "error": "资源暂时无法删除"})
                 return
             self._send(200, {"ok": True, "removed_files": removed})
 
@@ -1442,14 +1575,37 @@ def create_handler(app):
                 return
             self._send(200, {"ok": True, **result})
 
+        def _api_audio_music(self):
+            data = self._json_body()
+            if data is None:
+                return
+            action = data.get("action")
+            if action == "folder" and self._is_remote():
+                self._send(403, {"error": "请在音频服务电脑上打开本机存在页来指定文件夹"})
+                return
+            try:
+                result = audio_service.music_control(action, data.get("value"))
+            except Exception as exc:
+                self._send(getattr(exc, "status", 502), {
+                    "error": str(exc) if hasattr(exc, "status") else "音乐控制失败"})
+                return
+            self._send(200, result)
+
         def _api_dialogue_message(self):
             if not cfg_bool(_read_local_cfg().get("dialogue_enabled"), True):
                 self._send(403, {"error": "AI 对话已由管理员关闭"})
                 return
-            data = self._json_body()
+            data = self._json_body(limit=14 * 1024 * 1024)
             if data is None:return
+            if "attachments" in data and not isinstance(data["attachments"], list):
+                self._send(400, {"error": "附件格式无效"})
+                return
             try:
-                result = audio_service.send_dialogue(data.get("text"), data.get("request_id"))
+                if data.get("attachments") or data.get("image_generation") is not None:
+                    result = audio_service.send_dialogue(data.get("text"), data.get("request_id"), attachments=data.get("attachments"),
+                                                         conversation_id=data.get("conversation_id"), image_generation=data.get("image_generation"))
+                else:
+                    result = audio_service.send_dialogue(data.get("text"), data.get("request_id"))
                 self._send(202, result)
             except Exception as exc:
                 self._send(getattr(exc, "status", 502), {"error": str(exc) if hasattr(exc, "status") else "对话服务暂不可用"})
@@ -1500,6 +1656,63 @@ def create_handler(app):
             except Exception as exc:
                 self._send(getattr(exc, "status", 502), {"ok": False, "error":
                     str(exc) if hasattr(exc, "status") else "固件上传失败"})
+
+        def _api_flitime(self, path, query, method):
+            if flitime_service is None:
+                self._send(503, {"ok": False, "error": "Flitime 本机服务未启用"})
+                return
+            routes = {
+                "/api/flitime/device": {"GET", "POST"},
+                "/api/flitime/time": {"POST"},
+                "/api/flitime/weather": {"GET", "POST"},
+                "/api/flitime/weather/days": {"GET"},
+                "/api/flitime/oracle": {"GET", "POST"},
+                "/api/flitime/firmware": {"POST"},
+            }
+            if method not in routes.get(path, ()):
+                self._send(404, {"error": "not found"})
+                return
+            try:
+                params = urllib.parse.parse_qs(query, max_num_fields=5)
+                if method == "GET":
+                    if path == "/api/flitime/device":
+                        result = flitime_service.status()
+                    elif path == "/api/flitime/weather":
+                        result = flitime_service.current_weather()
+                    elif path == "/api/flitime/weather/days":
+                        result = flitime_service.weather_days_view()
+                    else:
+                        before = params.get("before", [""])[0]
+                        if before and not re.fullmatch(r"[0-9]{1,6}", before):
+                            raise FlitimeError("卦象分页位置无效", 400)
+                        result = flitime_service.oracle_archive(int(before) if before else None)
+                elif path == "/api/flitime/firmware":
+                    lengths = self.headers.get_all("Content-Length", [])
+                    if (self.headers.get("Content-Type") != "application/octet-stream" or len(lengths) != 1
+                            or not re.fullmatch(r"[0-9]{1,8}", lengths[0]) or self.headers.get("Transfer-Encoding")):
+                        raise FlitimeError("请选择 Flitime 应用固件文件", 400)
+                    self.connection.settimeout(30)
+                    result = flitime_service.upload_firmware(params.get("host", [""])[0], self.rfile, int(lengths[0]))
+                else:
+                    data = self._json_body(limit=1024)
+                    if data is None:
+                        return
+                    target = data.get("host")
+                    if path == "/api/flitime/device":
+                        result = flitime_service.configure(target)
+                    elif path == "/api/flitime/time":
+                        result = flitime_service.sync_time(target, data.get("direction"))
+                    elif path == "/api/flitime/weather":
+                        result = flitime_service.push_weather(target, automatic=data.get("automatic") is True)
+                    else:
+                        result = flitime_service.sync_oracle(target)
+                self._send(200, result)
+            except FlitimeError as error:
+                self._send(error.status, {"ok": False, "error": str(error)})
+            except ValueError:
+                self._send(400, {"ok": False, "error": "Flitime 请求参数无效"})
+            except (OSError, sqlite3.Error):
+                self._send(503, {"ok": False, "error": "Flitime 本机服务暂不可用"})
 
         def _api_sensor_firmware(self):
             try:

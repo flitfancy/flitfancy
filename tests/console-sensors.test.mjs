@@ -25,6 +25,7 @@ class FakeElement {
   get textContent() { return this._textContent; }
   appendChild(child) { this.children.push(child); return child; }
   addEventListener(name, handler) { this.handlers[name] = handler; }
+  setAttribute(name, value) { this[name] = value; }
 }
 
 const grid = new FakeElement();
@@ -52,6 +53,9 @@ const window = {
     },
   },
 };
+vm.runInNewContext(fs.readFileSync(new URL("../docs/assets/presence-transpose.js", import.meta.url), "utf8"), {
+  window, Date: TestDate,
+});
 vm.runInNewContext(source, {
   window,
   Date: TestDate,
@@ -96,6 +100,8 @@ window.FlitFancySensorState.isOnline = (row) => row && row.channel === "CH6" && 
 privateSensors.render([heart]);
 assert.equal(grid.children[6].children[1].textContent, "78 bpm", "匿名页面显示新鲜心率");
 privateSensors.render([{channel:"CH7",ok:1,force_raw:0,force_mv:0,force_saturated:0}]);
+const forceLabel = grid.children[7].children[0].children[0];
+assert.equal(forceLabel.textContent, "CH7 · HSFPAR004A · 压力");
 assert.match(grid.children[7].children[1].textContent, /^0 原始码\s+·\s+0\.0000 mV$/, "零原始码是有效测量");
 assert.match(grid.children[7].children[2].textContent, /尚未标定力值/);
 privateSensors.render([{channel:"CH7",ok:1,force_raw:-950,force_mv:-7.421875,force_saturated:1}]);
@@ -114,6 +120,37 @@ privateSensors.render([{...optical,uv_raw:0}]);
 assert.match(grid.children[3].children[2].textContent, /UV 指数 ≈0\.0$/);
 privateSensors.render([{...optical,uv_raw:null}]);
 assert.equal(grid.children[3].children[2].textContent, "", "缺失 UV 不能被当成测得零值");
+
+const dialog = new FakeElement();
+const previewText = new FakeElement();
+dialog.showModal = () => { dialog.open = true; };
+dialog.close = () => { dialog.open = false; dialog.handlers.close(); };
+const previewRoles = {"sensor-grid": grid, "sensor-updated": updated, "sensor-preview": dialog, "sensor-preview-text": previewText};
+let finishFlitime;
+const withPreview = window.FlitFancyConsoleSensors.create({
+  query: selector => previewRoles[selector.match(/"([^"]+)"/)[1]],
+  readFlitime: () => new Promise(resolve => { finishFlitime = resolve; }),
+});
+window.FlitFancySensorState.isOnline = realSensorState.isOnline;
+withPreview.render([optical]);
+const previewButton = grid.children[8];
+assert.equal(previewButton.textContent, "转置", "转置紧接八张卡片，占用桌面网格的空位");
+const opened = previewButton.handlers.click();
+assert.equal(dialog.open, true);
+await Promise.resolve();
+finishFlitime({hostTime: clockNow, text: "Flitime\n时间｜10:03:52　设备时钟 10:03:52"});
+await opened;
+assert.match(previewText.textContent, /^本机时间：2026-10-30 10:03:52 \+08:00/);
+assert.match(previewText.textContent, /现实感知｜10:03:52[\s\S]+ALS 160045、UV 12、≈32009 lux/);
+assert.match(previewText.textContent, /Flitime\n时间｜10:03:52/);
+dialog.close();
+const pending = previewButton.handlers.click();
+await Promise.resolve();
+withPreview.clearPrivate();
+finishFlitime({hostTime: clockNow, text: "旧会话内容"});
+await pending;
+assert.equal(dialog.open, false);
+assert.equal(previewText.textContent, "", "退出登录清除打开的预览并丢弃先前请求");
 
 window.FlitFancySensorState.fingerprint = realSensorState.fingerprint;
 const oldSignal = {...optical,channel:"CH0",ts:new Date(clockNow-10000).toISOString(),rssi_dbm:-45};

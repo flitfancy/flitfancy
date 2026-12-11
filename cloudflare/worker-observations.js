@@ -48,11 +48,9 @@ function validSourceUrl(value) {
   }
 }
 
-function unixTime(value) {
+function unixTime(value, fallback = Math.floor(Date.now() / 1000)) {
   const parsed = new Date(value || "");
-  return Number.isNaN(parsed.getTime())
-    ? Math.floor(Date.now() / 1000)
-    : Math.floor(parsed.getTime() / 1000);
+  return Number.isNaN(parsed.getTime()) ? fallback : Math.floor(parsed.getTime() / 1000);
 }
 
 function validDate(value) {
@@ -94,7 +92,7 @@ export async function handleObservationCreate(request, env) {
   const { body, uid } = pre;
   await ensureTables(env);
   if (body.published !== true) {
-    const result = await applyContentSync(env, "observations", uid, pre.syncRevision, (gate, gateValues) => [
+    const result = await applyContentSync(env, "observations", uid, pre.syncRevision, null, (gate, gateValues) => [
       // 正版本由各星弦自己的撤下版本负责清理；否则会误删另一个资源已接受的新版本。
       ...(pre.syncRevision === 0 ? [env.DB.prepare(
         `DELETE FROM observation_links WHERE (source_uid = ? OR target_uid = ?) AND ${gate}
@@ -127,7 +125,9 @@ export async function handleObservationCreate(request, env) {
   if (sourceName.length > 160 || sourceUrl.length > 1000 || !validSourceUrl(sourceUrl)) {
     return json({ ok: false, error: "invalid observation source" }, 400);
   }
-  const result = await applyContentSync(env, "observations", uid, pre.syncRevision, (gate, gateValues) => [env.DB.prepare(
+  const mutation = [unixTime(body.created_at, null), unixTime(body.updated_at, null), title,
+    category, tags, summary, content, discoveredAt, sourceName, sourceUrl];
+  const result = await applyContentSync(env, "observations", uid, pre.syncRevision, mutation, (gate, gateValues) => [env.DB.prepare(
     `INSERT INTO observations(
        uid, created_ts, updated_ts, title, category, tags_json, summary,
        content, discovered_at, source_name, source_url, published
@@ -156,7 +156,7 @@ export async function handleObservationLinkCreate(request, env) {
   const { body, uid } = pre;
   await ensureTables(env);
   if (body.published !== true) {
-    const result = await applyContentSync(env, "observation_links", uid, pre.syncRevision, (gate, gateValues) => [
+    const result = await applyContentSync(env, "observation_links", uid, pre.syncRevision, null, (gate, gateValues) => [
       env.DB.prepare(`DELETE FROM observation_links WHERE uid = ? AND ${gate}`).bind(uid, ...gateValues),
     ]);
     return contentSyncResponse(result, { uid, published: false });
@@ -174,7 +174,9 @@ export async function handleObservationLinkCreate(request, env) {
   if (!["weak", "medium", "strong"].includes(strength)) {
     return json({ ok: false, error: "invalid observation link strength" }, 400);
   }
-  const result = await applyContentSync(env, "observation_links", uid, pre.syncRevision, (gate, gateValues) => [env.DB.prepare(
+  const mutation = [unixTime(body.created_at, null), unixTime(body.updated_at, null), sourceUid,
+    targetUid, relation, body.strength ?? null];
+  const result = await applyContentSync(env, "observation_links", uid, pre.syncRevision, mutation, (gate, gateValues) => [env.DB.prepare(
     `INSERT INTO observation_links(
        uid, created_ts, updated_ts, source_uid, target_uid, relation, strength
      ) SELECT ?,?,?,?,?,?,? WHERE ${gate}

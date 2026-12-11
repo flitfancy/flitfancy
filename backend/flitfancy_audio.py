@@ -77,7 +77,7 @@ class AudioService:
     def status(self):
         try:
             data = self._json("GET", "/status", timeout=3)
-            return {"available": True, **data}
+            return {"available": True, **data, "local_dialogue_attachment_version": 1}
         except AudioServiceError as exc:
             return {"available": False, "board_connected": False,
                     "model": "offline", "error": str(exc)}
@@ -136,7 +136,29 @@ class AudioService:
             raise AudioServiceError("未知音频控制命令", 400)
         return self._json("POST", path, timeout=8)
 
-    def send_dialogue(self, text, request_id):
+    def music_control(self, action, value):
+        if action not in ("folder", "mode", "play", "previous", "next"):
+            raise AudioServiceError("未知音乐命令", 400)
+        return self._json("POST", "/music", {"action": action, "value": value})
+
+    def send_dialogue(self, text, request_id, attachments=None, conversation_id=None, image_generation=None):
+        if image_generation is not None and (not isinstance(image_generation, dict) or image_generation.get("format") not in ("png", "jpeg", "webp")):
+            raise AudioServiceError("图片输出格式无效", 400)
+        if attachments:
+            from flitfancy_model_attachments import ImageError, read_attachments
+            try:
+                files = read_attachments(attachments)
+            except ImageError as exc:
+                raise AudioServiceError(str(exc), 400) from None
+            attachments = [{"name": file["name"], "mime": file["mime"], "data": original["data"]}
+                           for file, original in zip(files, attachments)]
+            if isinstance(text, str) and not text.strip():
+                text = "请查看附件。"
+        if attachments or image_generation is not None:
+            if self._json("GET", "/v1/dialogue", timeout=3).get("attachment_version") != 1:
+                raise AudioServiceError("小流萤附件桥接未就绪，请更新并重启相关服务", 503)
+            if not isinstance(conversation_id, str) or not conversation_id or len(conversation_id) > 128:
+                raise AudioServiceError("当前会话尚未同步，请稍后再试", 409)
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
             raise AudioServiceError("消息长度需为 1–2000 字", 400)
         import uuid
@@ -145,7 +167,14 @@ class AudioService:
                 raise ValueError()
         except (ValueError, TypeError, AttributeError):
             raise AudioServiceError("请求编号无效", 400) from None
-        return self._json("POST", "/v1/dialogue/messages", {"text": text, "request_id": request_id})
+        payload = {"text": text, "request_id": request_id}
+        if attachments:
+            payload["attachments"] = attachments
+        if attachments or image_generation is not None:
+            payload["conversation_id"] = conversation_id
+        if image_generation is not None:
+            payload["image_generation"] = {"format": image_generation["format"]}
+        return self._json("POST", "/v1/dialogue/messages", payload, timeout=30 if attachments else 8)
 
     def control_dialogue_conversation(self, action, request_id, conversation_id=""):
         import uuid

@@ -37,11 +37,16 @@ try {
     assert.equal(result.body.sync_revision, 2, "conflict must report accepted version, not incoming version");
     assert.equal(saved("essays", essay.uid), undefined);
   }
+  result = await post("essays", { uid: essay.uid, published: false, sync_revision: 2 });
+  assert.equal(result.status, 200, "the same withdrawal is idempotent");
   result = await post("essays", { ...essay, sync_revision: 2 });
-  assert.equal(result.status, 200, "equal-version retry is idempotent");
+  assert.equal(result.status, 409, "a publish cannot reuse the withdrawal revision");
   assert.equal(result.body.sync_revision, 2);
   assert.equal(saved("essays", essay.uid), undefined, "same version cannot replace a tombstone with a publish");
   await post("essays", { ...essay, content: "New public body", sync_revision: 3 });
+  result = await post("essays", { uid: essay.uid, published: false, sync_revision: 3 });
+  assert.equal(result.status, 409, "restored copies cannot unknowingly reuse the cloud revision");
+  assert.equal(saved("essays", essay.uid).content, "New public body");
   result = await post("essays", { uid: essay.uid, published: false, sync_revision: 2 });
   assert.equal(result.status, 409);
   assert.equal(saved("essays", essay.uid).content, "New public body", "stale withdrawal cannot erase a new publish");
@@ -81,7 +86,8 @@ try {
   ]) {
     assert.equal((await post(resource, { ...payload, sync_revision: 2 })).status, 200);
     assert.equal((await post(resource, { ...payload, content: "Stale", sync_revision: 1 })).status, 409);
-    assert.equal((await post(resource, { ...payload, content: "Same version mutation", sync_revision: 2 })).status, 200);
+    assert.equal((await post(resource, { ...payload, sync_revision: 2 })).status, 200);
+    assert.equal((await post(resource, { ...payload, content: "Same version mutation", sync_revision: 2 })).status, 409);
     assert.equal(saved(resource, payload.uid).content, "Latest");
     assert.equal((await post(resource, { ...payload, content: "Legacy downgrade" })).status, 409);
   }
@@ -90,7 +96,8 @@ try {
   await post("observations", { ...other, sync_revision: 1 });
   await post("observation-links", { ...link, sync_revision: 1 });
   assert.equal(saved("observation-links", link.uid).strength, "strong");
-  await post("observation-links", { ...link, strength: "weak", sync_revision: 1 });
+  assert.equal((await post("observation-links", { ...link, sync_revision: 1 })).status, 200);
+  assert.equal((await post("observation-links", { ...link, strength: "weak", sync_revision: 1 })).status, 409);
   assert.equal(saved("observation-links", link.uid).strength, "strong", "equal link version cannot change accepted content");
 
   // A versioned observation withdrawal hides links, but does not erase another
@@ -147,11 +154,19 @@ try {
     }
   }
 
-  // DDL memoization must be scoped by DB binding, including independent test DBs.
+  // Older ledgers did not record what was accepted for the revision.
   const secondEnv = { ...env, DB: new SqliteD1() };
   try {
-    result = await post("essays", { ...essay, sync_revision: 1 }, secondEnv);
+    secondEnv.DB.sqlite.exec(`CREATE TABLE content_sync_versions(
+      resource TEXT NOT NULL, uid TEXT NOT NULL, sync_revision INTEGER NOT NULL,
+      mutation_token TEXT NOT NULL, PRIMARY KEY(resource, uid))`);
+    secondEnv.DB.sqlite.prepare("INSERT INTO content_sync_versions VALUES ('essays',?,2,'old')").run(essay.uid);
+    result = await post("essays", { ...essay, sync_revision: 2 }, secondEnv);
+    assert.equal(result.status, 409, "an old receipt cannot certify a restored revision");
+    assert.equal(result.body.sync_revision, 2);
+    result = await post("essays", { ...essay, sync_revision: 3 }, secondEnv);
     assert.equal(result.status, 200);
+    assert.equal(result.body.content_verified, true);
     assert.equal(secondEnv.DB.sqlite.prepare("SELECT content FROM essays WHERE uid=?").get(essay.uid).content, essay.content);
   } finally { secondEnv.DB.sqlite.close(); }
 } finally { env.DB.sqlite.close(); }

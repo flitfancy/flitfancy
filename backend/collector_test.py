@@ -27,14 +27,15 @@ def run():
         thread = threading.Thread(target=listener.serve_forever, daemon=True)
         thread.start()
 
-        def request(path, body=None, token=None):
+        def request(path, body=None, token=None, *, method=None):
             headers = {"Content-Type": "application/json", "Host": "console.flitfancy.com"}
             if token:
                 headers["Authorization"] = "Bearer " + token
             packet = None if body is None else json.dumps(body).encode()
             try:
                 response = urllib.request.urlopen(urllib.request.Request(
-                    "http://127.0.0.1:%d%s" % (listener.server_port, path), data=packet, headers=headers), timeout=5)
+                    "http://127.0.0.1:%d%s" % (listener.server_port, path),
+                    data=packet, headers=headers, method=method), timeout=5)
             except urllib.error.HTTPError as error:
                 response = error
             with response:
@@ -42,7 +43,9 @@ def run():
 
         try:
             assert request('/api/collectors')[0] == 401
-            assert request('/api/collectors/pairing', {"name": "手机"})[0] == 401
+            # Auth runs before body parsing. An unread POST body can cause a
+            # TCP reset on Windows and hide the intended 401 from the client.
+            assert request('/api/collectors/pairing', method='POST')[0] == 401
             status, login = request('/api/admin/login', {"username": "fixture-admin", "password": "fixture-password-for-test"})
             assert status == 200
             admin = login['token']
@@ -53,7 +56,7 @@ def run():
             token = device['collector_token']
             assert request('/api/collectors/claim', {"pairing_code": pairing['pairing_code']})[0] == 401
             assert request('/api/admin/config', token=token)[0] == 401
-            assert request('/api/collectors/ingest', {"protocol": 1, "events": []})[0] == 401
+            assert request('/api/collectors/ingest', method='POST')[0] == 401
             now = datetime.now(timezone.utc)
             row = {"ts": now.isoformat(), "board": "fixture-board", "channel": "CH6", "channel_index": 6,
                    "sensor": "CH6 BLE-HR", "ok": 1, "heart_rate_bpm": 76, "hr_connected": 1,
@@ -99,7 +102,7 @@ def run():
                 assert con.execute('SELECT COUNT(*) FROM sensors').fetchone()[0] == 2
                 assert not con.execute('SELECT 1 FROM collector_receipts WHERE event_id=?',(failed_id,)).fetchone()
             assert request('/api/collectors/revoke', {"device_id": device['device_id']}, admin)[0] == 200
-            assert request('/api/collectors/ingest', batch, token)[0] == 401
+            assert request('/api/collectors/ingest', token=token, method='POST')[0] == 401
             assert request('/api/collectors')[0] == 401
             assert request('/api/collectors', token=admin)[1]['devices'][0]['revoked_at'] is not None
             print('Mobile collectors: HTTP auth, one-use pairing, scoped token, revoke, raw archive, retry dedup, conflicts, field filtering and old-upload live-data protection passed')

@@ -15,6 +15,7 @@ from dataclasses import fields
 from datetime import timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from flitfancy_openai import OpenAIError
 from flitfancy_model_history import ModelHistoryError, ModelHistoryService
@@ -182,6 +183,44 @@ class ModelHistoryTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         with self.assertRaises(ModelHistoryError): self.send(session, "不同内容", request=request)
 
+    def test_complete_turn_replays_without_contacting_worker(self):
+        session = self.service.create_conversation()["id"]
+        request = str(uuid.uuid4())
+        self.send(session, "本地历史", request=request)
+        with patch.object(self.service, "read_config", side_effect=OpenAIError("离线")) as remote:
+            response = self.send(session, "本地历史", request=request)
+            self.assertTrue(response["replayed"])
+            self.assertEqual(response["turn"]["reply"], "答复 本地历史")
+            with self.assertRaises(ModelHistoryError):
+                self.send(session, "正文不同", request=request)
+            remote.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_completion_save_retries_without_a_second_inference(self):
+        session = self.service.create_conversation()["id"]
+        request = str(uuid.uuid4())
+        with patch.object(self.service, "_finish", side_effect=sqlite3.OperationalError("fixture database busy")):
+            result = self.send(session, "已经推理", request=request)
+            self.assertEqual(result["state"], "unsaved")
+            self.assertEqual(result["reply"], "答复 已经推理")
+        self.assertEqual(self.service.get_conversation(session)["turns"][0]["status"], "complete")
+        self.assertEqual(self.send(session, "已经推理", request=request)["state"], "complete")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.send(session, "接下来这条")["state"], "complete")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_unsupported_files_and_image_generation_do_not_start_a_turn(self):
+        session = self.service.create_conversation()["id"]
+        for options, code in (
+            ({"attachments": [{"mime": "application/pdf", "name": "test.pdf", "data": "JVBERi0xLjQ="}]}, "images_unsupported"),
+            ({"image_generation": {"format": "png"}}, "image_generation_unsupported"),
+        ):
+            with self.assertRaises(OpenAIError) as error:
+                self.service.send(session, str(uuid.uuid4()), "测试", self.profile, **options)
+            self.assertEqual(error.exception.code, code)
+        self.assertEqual(self.service.get_conversation(session)["turns"], [])
+        self.assertEqual(self.calls, [])
+
     def test_interrupted_turn_is_not_automatically_retried(self):
         session = self.service.create_conversation()["id"]
         self.service.begin_turn(session, str(uuid.uuid4()), "中断问题", self.profile)
@@ -249,13 +288,17 @@ const request=async(url,options={})=>{
   const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error),{status:response.status,data});return data;
 };
 function mount(){const nodes=new Map(),query=k=>{if(!nodes.has(k))nodes.set(k,new Element());return nodes.get(k)};return {get:r=>query('[data-role="'+r+'"]'),chat:window.FlitFancyConsoleGPT.create({query,request})};}
-const tick=()=>new Promise(resolve=>setTimeout(resolve,30));
+async function waitReady(ui){
+  const deadline=Date.now()+5000;
+  while(ui.get('gpt-input').disabled && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(ui.get('gpt-input').disabled,false,'model chat did not finish loading');
+}
 (async()=>{
-  const a=mount();a.chat.start();a.chat.setAuthenticated(true);await a.chat.refreshStatus();await tick();await a.chat.selectSession('');
+  const a=mount();a.chat.start();a.chat.setAuthenticated(true);await a.chat.refreshStatus();await waitReady(a);await a.chat.selectSession('');
   a.get('gpt-input').value='first session';await a.chat.send();const first=selections.get('flitfancy-model-admin-active');
   await a.chat.selectSession('');a.get('gpt-input').value='other session';await a.chat.send();
   await a.chat.selectSession(first);a.chat.dispose();
-  const b=mount();b.chat.start();b.chat.setAuthenticated(true);await b.chat.refreshStatus();await tick();
+  const b=mount();b.chat.start();b.chat.setAuthenticated(true);await b.chat.refreshStatus();await waitReady(b);
   assert.equal(b.get('gpt-log').children[0].children[1].textContent,'first session');
   b.get('gpt-input').value='continue first';await b.chat.send();
   b.get('gpt-provider').value=profiles[1].profile_id;b.get('gpt-provider').handlers.change();

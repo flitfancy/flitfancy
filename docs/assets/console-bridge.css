@@ -11,8 +11,65 @@
 .bridge-path { display: grid; gap: 7px; margin: 16px 0; color: var(--muted); font-size: var(--fs-meta); }
 .bridge-path input { width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: rgba(0, 0, 0, 0.12); color: var(--text); font: inherit; }
 .bridge-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.flitime-head { margin-bottom: 0; flex-wrap: wrap; }
+.flitime-link { display: inline-flex; align-items: center; gap: 6px; }
+.flitime-link::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.flitime-link[data-connected="true"]::before { background: var(--cyan); }
+.flitime-settings { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; }
 .flitime-actions { align-items: end; }
-.flitime-actions .bridge-path { min-width: 190px; margin: 0; }
+.flitime-actions .bridge-path { flex: 0 1 220px; min-width: 0; margin: 0; }
+.flitime-modules { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.flitime-module { min-width: 0; padding: 13px 14px; background: rgba(0, 0, 0, 0.13); border: 1px solid var(--border); border-radius: 10px; }
+.flitime-module-head { margin-bottom: 8px; }
+.flitime-module-head h3, .flitime-module-title { margin: 0; font-family: var(--font-display); font-size: var(--fs-body); font-weight: 500; color: var(--amber-soft); }
+.flitime-detail { margin: 0; color: var(--muted); font-size: var(--fs-fine); }
+.flitime-readings { display: grid; gap: 6px; margin: 0; font-size: var(--fs-meta); }
+.flitime-readings div { display: flex; flex-wrap: wrap; gap: 2px 8px; justify-content: space-between; }
+.flitime-readings dt { color: var(--muted); }
+.flitime-readings dd { margin: 0; font-variant-numeric: tabular-nums; }
+.flitime-summary { padding: 0; }
+.flitime-fold-head { display: flex; width: 100%; flex-wrap: wrap; gap: 5px 10px; align-items: center; padding: 11px 14px 8px; background: transparent; border: 0; color: inherit; font: inherit; cursor: pointer; border-radius: 9px; }
+.flitime-fold-head::after { content: "▸"; color: var(--amber-soft); }
+.flitime-fold-head[aria-expanded="true"]::after { content: "▾"; }
+.flitime-fold-head:hover { background: rgba(255, 255, 255, 0.025); }
+.flitime-fold-head:focus-visible, .flitime-oracle-history:focus-visible, .flitime-days-scroll:focus-visible { outline: 1px solid var(--amber-soft); outline-offset: -3px; }
+.flitime-fold-value { margin-left: auto; color: var(--muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
+.flitime-card-content { padding: 0 14px 12px; }
+.flitime-today { margin: 0 0 3px; font-size: var(--fs-panel-title); font-variant-numeric: tabular-nums; }
+.flitime-weather-readings { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin-top: 9px; }
+.flitime-card-content > .btn { margin-top: 7px; }
+.flitime-expanded { grid-column: 1 / -1; scroll-margin-top: 110px; }
+.flitime-expanded-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.flitime-weather-days { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 12px; }
+.flitime-weather-days h4 { margin: 0 0 5px; color: var(--amber-soft); font-size: var(--fs-meta); font-weight: 500; }
+.flitime-days-scroll { max-height: 265px; overflow: auto; }
+.flitime-days-table { width: 100%; border-collapse: collapse; font-size: var(--fs-fine); font-variant-numeric: tabular-nums; text-align: left; }
+.flitime-days-table :is(th, td) { padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.flitime-days-table th { position: sticky; top: 0; background: var(--bg); color: var(--muted); font-weight: 500; }
+.flitime-days-table :is(th, td):nth-last-child(-n+2) { text-align: right; white-space: nowrap; }
+.flitime-module-actions { padding-top: 11px; }
+.flitime-module .btn { padding: 5px 10px; font-size: var(--fs-fine); }
+.flitime-panel button:disabled { opacity: 0.45; cursor: default; }
+.flitime-module .bridge-message { margin-top: 8px; font-size: var(--fs-fine); }
+.flitime-oracle-history { display: grid; max-height: 310px; margin: 0; padding: 0 6px 0 0; overflow: auto; overscroll-behavior: contain; list-style: none; }
+.flitime-oracle-record { display: grid; grid-template-columns: 29px minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; padding: 8px 0; font-size: var(--fs-meta); }
+.flitime-oracle-record + .flitime-oracle-record { border-top: 1px solid var(--border); }
+.flitime-oracle-record time { font-variant-numeric: tabular-nums; }
+.flitime-oracle-preview { margin: 0; padding: 0; list-style: none; }
+.flitime-oracle-preview .flitime-oracle-record { grid-template-columns: 29px minmax(0, 1fr); padding-top: 4px; }
+.flitime-oracle-preview .flitime-hexagram { grid-row: span 2; }
+.flitime-hexagram { display: grid; gap: 2px; }
+.flitime-hexagram span { height: 3px; background: currentcolor; border-radius: 1px; }
+.flitime-hexagram .yin { background: linear-gradient(to right, currentcolor 0 43%, transparent 43% 57%, currentcolor 57% 100%); }
+.flitime-hexagram .moving { color: var(--amber); }
+
+@media (max-width: 780px) {
+  .flitime-modules, .flitime-weather-days { grid-template-columns: 1fr; }
+}
+@media (max-width: 440px) {
+  .flitime-oracle-record { grid-template-columns: 29px minmax(0, 1fr); }
+  .flitime-hexagram { grid-row: span 2; }
+}
 .bridge-console button:disabled { opacity: 0.45; cursor: default; }
 .bridge-job { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 16px; }
 .bridge-job-head { justify-content: space-between; font-size: var(--fs-meta); overflow-wrap: anywhere; }

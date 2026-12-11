@@ -27,8 +27,26 @@ const TABLE_CONTENT_SYNC_VERSIONS = `CREATE TABLE IF NOT EXISTS content_sync_ver
       uid TEXT NOT NULL,
       sync_revision INTEGER NOT NULL,
       mutation_token TEXT NOT NULL,
+      mutation_digest TEXT,
       PRIMARY KEY(resource, uid)
     )`;
+
+async function hasColumn(env, table, name) {
+  const columns = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  return (columns.results || []).some(column => column.name === name);
+}
+
+function ensureContentSyncTable(env) {
+  return runOnce(env, "content_sync_versions:digest", async () => {
+    await env.DB.prepare(TABLE_CONTENT_SYNC_VERSIONS).run();
+    if (await hasColumn(env, "content_sync_versions", "mutation_digest")) return;
+    try {
+      await env.DB.prepare("ALTER TABLE content_sync_versions ADD COLUMN mutation_digest TEXT").run();
+    } catch (error) {
+      if (!await hasColumn(env, "content_sync_versions", "mutation_digest")) throw error;
+    }
+  });
+}
 
 /**
  * D1 batch 是事务。版本认领、正文写入/撤下及回执读数必须在同一 batch，
@@ -36,31 +54,37 @@ const TABLE_CONTENT_SYNC_VERSIONS = `CREATE TABLE IF NOT EXISTS content_sync_ver
  * mutation_token 只授权本次成功认领的请求；相同版本重试不再改写正文。
  * 旧客户端用版本 0，只有尚未接受正版本的记录允许继续接收旧协议。
  */
-export async function applyContentSync(env, resource, uid, revision, mutations, condition = null) {
-  await runDdlOnce(env, TABLE_CONTENT_SYNC_VERSIONS);
+export async function applyContentSync(env, resource, uid, revision, mutation, mutations, condition = null) {
+  await ensureContentSyncTable(env);
+  const bytes = new TextEncoder().encode(JSON.stringify(mutation));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const digest = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
   const token = crypto.randomUUID();
   const gate = `EXISTS (SELECT 1 FROM content_sync_versions
     WHERE resource = ? AND uid = ? AND mutation_token = ?)`;
   const gateValues = [resource, uid, token];
   const statements = [env.DB.prepare(
-    `INSERT INTO content_sync_versions(resource, uid, sync_revision, mutation_token)
-     SELECT ?,?,?,? WHERE ${condition ? condition.sql : "1"}
+    `INSERT INTO content_sync_versions(resource, uid, sync_revision, mutation_token, mutation_digest)
+     SELECT ?,?,?,?,? WHERE ${condition ? condition.sql : "1"}
      ON CONFLICT(resource, uid) DO UPDATE SET
        sync_revision = excluded.sync_revision,
-       mutation_token = excluded.mutation_token
+       mutation_token = excluded.mutation_token,
+       mutation_digest = excluded.mutation_digest
      WHERE excluded.sync_revision > content_sync_versions.sync_revision
         OR (excluded.sync_revision = 0 AND content_sync_versions.sync_revision = 0)`
-  ).bind(resource, uid, revision, token, ...(condition ? condition.values : [])),
+  ).bind(resource, uid, revision, token, digest, ...(condition ? condition.values : [])),
   ...mutations(gate, gateValues),
   env.DB.prepare(
-    "SELECT sync_revision, mutation_token FROM content_sync_versions WHERE resource = ? AND uid = ?"
+    "SELECT sync_revision, mutation_token, mutation_digest FROM content_sync_versions WHERE resource = ? AND uid = ?"
   ).bind(resource, uid)];
   const results = await env.DB.batch(statements);
   const current = results[results.length - 1].results?.[0];
   const currentRevision = current?.sync_revision ?? 0;
   return {
     sync_revision: currentRevision,
-    accepted: currentRevision === revision && (revision > 0 || current?.mutation_token === token),
+    // Legacy positive revisions without a digest cannot certify a replay.
+    accepted: currentRevision === revision &&
+      (revision > 0 ? current?.mutation_digest === digest : current?.mutation_token === token),
   };
 }
 
@@ -170,15 +194,17 @@ export function ensureObservationsTable(env) {
 
 async function ensureObservationsTableOnce(env) {
   await env.DB.prepare(TABLE_OBSERVATIONS).run();
-  const columns = await env.DB.prepare("PRAGMA table_info(observations)").all();
-  const names = (columns.results || []).map((column) => column.name);
-  if (!names.includes("published")) {
-    await env.DB.prepare(
-      "ALTER TABLE observations ADD COLUMN published INTEGER NOT NULL DEFAULT 0"
-    ).run();
-    await env.DB.prepare("UPDATE observations SET published = 1").run();
+  if (!await hasColumn(env, "observations", "published")) {
+    try {
+      await env.DB.batch([
+        env.DB.prepare("ALTER TABLE observations ADD COLUMN published INTEGER NOT NULL DEFAULT 0"),
+        env.DB.prepare("UPDATE observations SET published = 1"),
+      ]);
+    } catch (error) {
+      // Another isolate may have completed the entire migration.
+      if (!await hasColumn(env, "observations", "published")) throw error;
+    }
   }
-  return true;
 }
 
 async function ensureAnchorsTableOnce(env) {

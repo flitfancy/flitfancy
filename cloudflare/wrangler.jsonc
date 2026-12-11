@@ -5,6 +5,9 @@
   "compatibility_date": "2026-08-08",
   "account_id": "99007f44dc64030aa39ddba200194c89",
   "workers_dev": true,
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
   "routes": [
     {
       "pattern": "api.flitfancy.com",

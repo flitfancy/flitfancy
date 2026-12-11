@@ -216,7 +216,15 @@ def main():
                 "channel": "CH9", "sensor": "retention-test",
                 "ok": 1, "temp_c": 1,
             })
+            pair = [
+                {"channel": "CH0", "sensor": "CH0 test", "temp_c": 22},
+                {"channel": "CH1", "sensor": "CH1 test", "temp_c": 23},
+            ]
+            assert request(base, "/api/ingest", "POST", pair)["ingested"] == 2
+            request(base, "/api/ingest", "POST", [pair[0], None], expected=400)
             history = request(base, "/api/sensors/history")["rows"]
+            assert {item["channel"] for item in history} == {"CH0", "CH1"}
+            assert sum(item["sensor"] == "CH0 test" for item in history) == 1
             assert not any(r["channel"] == "CH9" for r in history), (
                 "超过 14 天的 SQLite 传感器明细应在写入后清理"
             )

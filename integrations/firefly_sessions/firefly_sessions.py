@@ -1,6 +1,7 @@
 """Use AstrBot's existing shared conversation manager; no private history copy."""
 import asyncio
 import time
+import uuid
 
 from astrbot.core.utils.session_lock import session_lock_manager
 
@@ -9,6 +10,7 @@ class FireflySessions:
     def __init__(self, bridge, base):
         self.bridge, self.base = bridge, base
         self.pending_result = None
+        self.instance_id = str(uuid.uuid4())
 
     async def post(self, path, payload):
         async with self.bridge.http.post(self.base + path, json=payload) as response:
@@ -24,7 +26,9 @@ class FireflySessions:
         owned.sort(key=lambda row: row.updated_at or row.created_at or 0, reverse=True)
         rows = [{'id': row.cid, 'title': (row.title or '未命名对话').strip()[:120] or '未命名对话'}
                 for row in owned[:2000]]
-        await self.post('/v1/dialogue/conversations/catalog', {'current_id': current, 'conversations': rows})
+        await self.post('/v1/dialogue/conversations/catalog', {
+            'current_id': current, 'conversations': rows, 'instance_id': self.instance_id,
+        })
         return current
 
     async def flush_result(self):
@@ -37,7 +41,9 @@ class FireflySessions:
     async def handle(self, event):
         key = event.get('data', {}).get('request_id', '')
         try:
-            claimed = await self.post('/v1/dialogue/conversations/claim', {'request_id': key})
+            claimed = await self.post('/v1/dialogue/conversations/claim', {
+                'request_id': key, 'instance_id': self.instance_id,
+            })
             if not claimed.get('run'):
                 return
             phase, error, current = 'error', '操作未完成，请检查服务状态', ''

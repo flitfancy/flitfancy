@@ -56,19 +56,33 @@ export async function handleHistoryUpdate(request, env) {
     rows.push({ channel, bucket, n, data: JSON.stringify(data), updated_ts: now });
   }
   await runDdlOnce(env, TABLE_HISTORY);
+  // Backfill resends the recent window every five minutes. Refresh the
+  // retention timestamp periodically without rewriting unchanged buckets each time.
+  const refreshBefore = now - 6 * 3600;
   const statements = rows.map((row) =>
     env.DB.prepare(
       `INSERT INTO sensor_history(channel, bucket, n, data, updated_ts)
        VALUES(?,?,?,?,?)
        ON CONFLICT(channel, bucket) DO UPDATE SET
-         n=excluded.n, data=excluded.data, updated_ts=excluded.updated_ts`
-    ).bind(row.channel, row.bucket, row.n, row.data, row.updated_ts)
+         n=excluded.n, data=excluded.data, updated_ts=excluded.updated_ts
+       WHERE sensor_history.n <> excluded.n OR sensor_history.data <> excluded.data
+         OR sensor_history.updated_ts <= ?`
+    ).bind(row.channel, row.bucket, row.n, row.data, row.updated_ts, refreshBefore)
   );
   await env.DB.batch(statements);
-  await env.DB.prepare(
-    "DELETE FROM sensor_history WHERE updated_ts < ?"
-  ).bind(now - 30 * 3600).run();
   return json({ ok: true, updated: rows.length });
+}
+
+export async function pruneSensorHistory(env, scheduledTime) {
+  if (!env.DB) throw new Error("Sensor history cleanup requires the D1 binding DB");
+  await runDdlOnce(env, TABLE_HISTORY);
+  await runDdlOnce(env,
+    "CREATE INDEX IF NOT EXISTS idx_sensor_history_updated_ts ON sensor_history(updated_ts)"
+  );
+  const cutoff = Math.floor(scheduledTime / 1000) - 30 * 3600;
+  return env.DB.prepare(
+    "DELETE FROM sensor_history WHERE updated_ts < ?"
+  ).bind(cutoff).run();
 }
 
 export async function handleHistoryGet(request, env) {
@@ -89,7 +103,7 @@ export async function handleHistoryGet(request, env) {
   const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
   const result = await env.DB.prepare(
     `SELECT bucket, n, data FROM sensor_history
-     WHERE channel = ? AND bucket >= ? ORDER BY bucket`
+     WHERE channel = ? AND julianday(bucket) >= julianday(?) ORDER BY julianday(bucket)`
   ).bind(channel, cutoff).all();
   const buckets = (result.results || []).map((row) => {
     try {

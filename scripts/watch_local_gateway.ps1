@@ -38,6 +38,8 @@ try {
             }
         }
         if (-not $gateway) {
+            # The watcher can outlive changes to the user's optional LAN binding.
+            $env:FLITFANCY_GATEWAY_LAN_IP = [Environment]::GetEnvironmentVariable('FLITFANCY_GATEWAY_LAN_IP', 'User')
             $arguments = 'run --config "' + $config + '" --adapter caddyfile'
             $started = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $flitRoot `
                 -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'caddy.out.log') `

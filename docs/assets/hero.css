@@ -37,7 +37,7 @@ h1 {
   filter: brightness(1.4) drop-shadow(0 0 12px rgba(255, 90, 0, 0.55));
 }
 
-/* 锁定“大标题:副标题”比例：副标题 = 标题 ÷ 7，随视口同步缩放 */
+/* 副标题的基础字号随首页标题缩放，再应用全站字号增量。 */
 .sub {
   font-size: var(--fs-hero-sub);
   margin-top: clamp(12px, 2.5vh, 26px);

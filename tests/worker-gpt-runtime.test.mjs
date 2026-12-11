@@ -14,6 +14,10 @@ const legacyKey = "fixture-legacy-key-0123456789";
 const managerToken = "fixture-cloudflare-token-0123456789";
 const calls = [];
 let providerRedirect = false, managerRedirect = false;
+let claimSave, finishSave;
+const secretReached = new Promise(resolve => { claimSave = resolve; });
+const releaseSecret = new Promise(resolve => { finishSave = resolve; });
+let pauseSecret = false;
 const workerDirectory = fileURLToPath(new URL("../cloudflare/", import.meta.url));
 const moduleNames = ["worker.js", ...fs.readdirSync(workerDirectory).filter(name => /^worker-.+\.js$/.test(name))];
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -43,6 +47,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       assert.equal(payload.name, "MODEL_OPENAI_SECRET");
       assert.equal(JSON.parse(payload.text).base_url, "https://api.openai.com/v1");
       if (managerRedirect) return new Response(null, {status: 302, headers: {Location: "https://attacker.example/"}});
+      if (pauseSecret) { claimSave(); await releaseSecret; }
       return Response.json({success: true});
     }
     throw new Error("unexpected outbound origin");
@@ -124,9 +129,29 @@ try {
   assert.equal(response.status, 502);
   assert.equal(calls.length, beforeManager + 1, "manager credential never follows a redirect");
   managerRedirect = false;
-  response = await post("/admin/model/config", config);
+  pauseSecret = true;
+  const saving = post("/admin/model/config", config);
+  try {
+    await secretReached;
+    const changedOtherProfile = await post("/admin/model/config", {provider: "legacy",
+      model: "deepseek-v4-pro", base_url: "https://api.deepseek.com",
+      access: "admin", public_daily_limit: 20, set_default: false});
+    assert.equal(changedOtherProfile.status, 409, "a competing save must surface a conflict");
+    assert.equal((await changedOtherProfile.json()).code, "config_conflict");
+  } finally {
+    finishSave();
+    response = await saving;
+  }
   assert.equal(response.status, 200, "actual Worker runtime must reach the Cloudflare secret API");
   assert.equal((await response.json()).pending, true);
+  const retried = await post("/admin/model/config", {provider: "legacy",
+    model: "deepseek-v4-pro", base_url: "https://api.deepseek.com",
+    access: "admin", public_daily_limit: 20, set_default: false});
+  assert.equal(retried.status, 200);
+  const db = await mf.getD1Database("DB");
+  const both = JSON.parse((await db.prepare("SELECT data FROM model_gateway_config WHERE id = 1").first()).data);
+  assert.equal(both.profiles.openai.model, config.model);
+  assert.equal(both.profiles.legacy.model, "deepseek-v4-pro");
   assert(!calls.includes("https://attacker.example"));
 } finally {
   await mf.dispose();

@@ -108,6 +108,27 @@ try {
   assert.equal(sqlite.prepare("SELECT strength FROM observation_links WHERE uid=?").get(linkUid).strength, "strong");
 } finally { sqlite.close(); }
 
+// Losing D1 during the backfill must also roll back the schema change.
+const legacyDB = new SqliteD1();
+try {
+  const { ensureObservationsTable, TABLE_OBSERVATIONS } = await import("../cloudflare/worker-storage.js");
+  legacyDB.sqlite.exec(TABLE_OBSERVATIONS.replace(",\n        published INTEGER NOT NULL DEFAULT 0", ""));
+  const uid = "observation-legacy-0001";
+  legacyDB.sqlite.prepare(`INSERT INTO observations
+    (uid,created_ts,updated_ts,title,category,summary,discovered_at)
+    VALUES (?,1,1,'test','事','old','2026-08-21')`).run(uid);
+  legacyDB.beforeBatch = statements => {
+    if (statements[0].sql.includes("ALTER TABLE observations")) {
+      statements[1] = legacyDB.prepare("UPDATE missing_fixture_table SET published = 1");
+    }
+  };
+  await assert.rejects(ensureObservationsTable({DB: legacyDB}), /missing_fixture_table/);
+  assert(!legacyDB.sqlite.prepare("PRAGMA table_info(observations)").all().some(column => column.name === "published"));
+  legacyDB.beforeBatch = null;
+  await ensureObservationsTable({DB: legacyDB});
+  assert.equal(legacyDB.sqlite.prepare("SELECT published FROM observations WHERE uid = ?").get(uid).published, 1);
+} finally { legacyDB.sqlite.close(); }
+
 // 纵深防御：即使清理事务异常、留下指向未公开星球的孤立弦，公网也不能泄露端点 UID。
 const hiddenEndpoint = "observation-star-beta-0002";
 env.DB.sqlite.prepare("UPDATE observations SET published=0 WHERE uid=?").run(hiddenEndpoint);

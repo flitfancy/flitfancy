@@ -1,7 +1,7 @@
 /* 云萤 · flitfancy —— 管理请求共享核心。
    console.js / journal-admin.js / remote.html 三处共用，避免行为再分叉：
    - 令牌读写（key 可配：本地登录令牌 vs 公网管理令牌）
-   - 统一 8 秒超时（AbortController）
+   - 管理请求默认 8 秒超时，文件上传按无进度时间计时
    - 鉴权头：authMode "relative"（仅相对 /api/ 路径带 Bearer）或 "always"
    - 非 2xx 统一抛带 status 的 Error（401 判定用状态码，不匹配中文文案）
    加载顺序：必须先于上述三个脚本（各 HTML 已放在最前）。 */
@@ -14,10 +14,15 @@
   }
 
   function writeToken(key, value) {
+    const storageKey = key || DEFAULT_KEY;
+    const before = readToken(storageKey);
     try {
-      if (value) sessionStorage.setItem(key || DEFAULT_KEY, value);
-      else sessionStorage.removeItem(key || DEFAULT_KEY);
-    } catch (e) { /* ignore */ }
+      if (value) sessionStorage.setItem(storageKey, value);
+      else sessionStorage.removeItem(storageKey);
+    } catch (e) { return; }
+    if (storageKey === DEFAULT_KEY && before !== (value || "") && global.dispatchEvent) {
+      global.dispatchEvent(new global.Event("flitfancy:admin-session-changed"));
+    }
   }
 
   function isAdminHost() {
@@ -37,6 +42,7 @@
   }
 
   const TIMEOUT_MS = 8000;   // 全站统一请求超时：管理请求/登录请求共用这一处
+  const UPLOAD_IDLE_MS = 30000;
 
   async function fetchWithTimeout(url, opts, headers) {
     const ctrl = new AbortController();
@@ -60,7 +66,51 @@
     }
   }
 
-  /** 请求并解析 JSON；非 2xx 抛带 status 的 Error；8 秒超时。 */
+  function uploadWithProgress(url, opts, headers) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const signal = opts.signal;
+      let timer;
+      const abort = () => xhr.abort();
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      };
+      const fail = message => {
+        cleanup();
+        reject(Object.assign(new Error(message), {status: 0}));
+      };
+      const rearm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(abort, UPLOAD_IDLE_MS);
+      };
+      xhr.upload.onprogress = event => {
+        rearm();
+        opts.onUploadProgress?.(event.loaded);
+      };
+      xhr.upload.onload = rearm;
+      xhr.onabort = () => fail(signal?.aborted ? "上传已暂停" : "上传长时间无进度，请重试");
+      xhr.onerror = () => fail("上传连接已中断，请重试");
+      xhr.onload = () => {
+        cleanup();
+        resolve({status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, json: () => xhr.response});
+      };
+      try {
+        if (signal?.aborted) { fail("上传已暂停"); return; }
+        xhr.open("POST", url);
+        xhr.responseType = "json";
+        for (const [name,value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+        signal?.addEventListener("abort", abort, {once: true});
+        rearm();
+        xhr.send(opts.body);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  /** 请求并解析 JSON，非 2xx 抛带 status 的 Error。 */
   async function request(url, options) {
     const opts = options || {};
     const headers = Object.assign({}, opts.headers || {});
@@ -68,7 +118,7 @@
     const token = authMode === "none" ? "" : readToken(opts.tokenKey);
     applyAuth(headers, url, token, authMode);
     if (opts.body && !Object.keys(headers).some(key => key.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
-    const response = await fetchWithTimeout(url, opts, headers);
+    const response = opts.upload ? await uploadWithProgress(url, opts, headers) : await fetchWithTimeout(url, opts, headers);
     if (response.status === 401 && token && readToken(opts.tokenKey) === token) writeToken(opts.tokenKey, "");
     let data = null;
     try { data = await response.json(); } catch (e) { data = {}; }

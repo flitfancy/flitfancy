@@ -5,6 +5,7 @@
   const PUBLIC_BASE = "https://api.flitfancy.com";
   const SENSOR_REFRESH_MS = 5000;
   const CONFIG_REFRESH_MS = 60000;
+  const SENSOR_MODE_KEY = "flitfancy.presence.sensor-source";
   const query = function (selector) { return document.querySelector(selector); };
   const failures = new Set();
 
@@ -47,10 +48,17 @@
   }
   if (!window.FlitFancyRefresh) { reportFailure('刷新调度'); return; }
   const serverOnline = window.FlitFancyAdmin.isAdminHost();
-  const pageName = query('[data-role="bridge-panel"]') ? 'console' : 'presence';
+  const tianxinRoot = query('[data-role="tianxin"]');
+  const pageName = tianxinRoot ? 'tianxin' : query('[data-role="bridge-panel"]') ? 'console' : 'presence';
+  if (pageName === 'presence' && window.location?.hash === '#tianxin') {
+    window.location.replace('tianxin.html');
+    return;
+  }
   const scheduler = window.FlitFancyRefresh.create({concurrency: 3});
   let authenticated = null, authRevision = 0, backendReady = false, statusChecked = false, loginRequired = null;
+  let dialogueRevision = "";
   let sensorMode = "public";
+  let sensorRevision = 0;
   const sensorSource = query('[data-role="sensor-source"]');
   const sensorSourceToggle = query('[data-role="sensor-source-toggle"]');
 
@@ -112,32 +120,66 @@
     return window.FlitFancyAdmin.fetchRaw(url, {authMode:'none',cache:'no-store'});
   }
 
+  async function readSensorRows(mode) {
+    if (mode === "local") {
+      const data = await request("/api/sensors/latest");
+      return Array.isArray(data.rows) ? data.rows : [];
+    }
+    const response = await fetchPublic(PUBLIC_BASE + "/sensors/latest");
+    if (!response.ok) throw Object.assign(new Error("public sensor request failed"), {status:response.status});
+    const data = await response.json();
+    return Array.isArray(data.rows) ? data.rows : [];
+  }
+
+  function restoreSensorMode(fallback = "local") {
+    try {
+      const saved = window.sessionStorage.getItem(SENSOR_MODE_KEY);
+      if (saved === "local" || saved === "public") return saved;
+    } catch { /* The signed-in default still works without browser storage. */ }
+    return fallback;
+  }
+
+  function rememberSensorMode(mode) {
+    try {
+      if (mode) window.sessionStorage.setItem(SENSOR_MODE_KEY,mode);
+      else window.sessionStorage.removeItem(SENSOR_MODE_KEY);
+    } catch { /* The page still works without browser storage. */ }
+  }
+
+  function setSensorMode(mode) {
+    if (sensorMode === mode) return;
+    sensorMode = mode;
+    sensorRevision++;
+    call(sensors,"render",[]);
+    if (sensorSource) sensorSource.textContent = mode === "local" ? "等待本机实时" : "等待公开快照";
+  }
+
   async function sendRequest(url, body) {
     return request(url, {method:"POST", body:JSON.stringify(body || {})});
   }
 
-  async function readPublicSensors() {
-    if (!sensors) return {skipped:true};
+  async function readTianxinWords() {
     const epoch = authRevision;
-    try {
-      const response = await fetchPublic(PUBLIC_BASE + "/sensors/latest");
-      if (!response.ok) throw Object.assign(new Error("public sensor request failed"), {status:response.status});
-      const data = await response.json();
-      if (epoch !== authRevision || sensorMode !== "public") return {skipped:true};
-      (data.rows || []).forEach(function (row) { call(sensors,"notePressure",row); });
-      call(sensors, "render", data.rows || []);
-      if (sensorSource) sensorSource.textContent = "公开快照";
-      return {ok:true};
-    } catch (error) { return {ok:false,status:error.status}; }
+    const sourceEpoch = sensorRevision;
+    const authorized = () => epoch === authRevision && sourceEpoch === sensorRevision && serverOnline && !!call(admin,"token");
+    if (!authorized()) return null;
+    const transpose = window.FlitFancyPresenceTranspose;
+    const capturedAt = Date.now();
+    const [rows, flitime] = await Promise.all([
+      readSensorRows(sensorMode).catch(() => []),
+      transpose.readFlitime(request, authorized),
+    ]);
+    return authorized() ? transpose.compose(transpose.sensingSnapshot(rows, capturedAt), flitime, capturedAt) : null;
   }
 
   const services = query('[data-role="ffs-start"]') ? createModule("服务状态", window.FlitFancyConsoleServices) : null;
   const sensors = query('[data-role="sensor-grid"]') ? createModule("环境数据", window.FlitFancyConsoleSensors, {
     query:query, request:request, publicBase:PUBLIC_BASE, overviewRefreshMs:CONFIG_REFRESH_MS, scheduler:scheduler,
-  }, [window.FlitFancySensorState, window.FlitFancyConsoleOverview]) : null;
+    readFlitime:function () { return call(flitime,"readSnapshot"); },
+  }, [window.FlitFancySensorState, window.FlitFancyConsoleOverview, window.FlitFancyPresenceTranspose]) : null;
   const authOnly = !query('[data-role="admin-panel"]');
   const admin = createModule("管理面板", window.FlitFancyConsoleAdmin, {
-    query:query, authOnly:authOnly, isServerOnline:function () { return serverOnline; },
+    query:query, authOnly:authOnly, pageName:pageName + ".html", isServerOnline:function () { return serverOnline; },
     externalModelSettings:!!(serverOnline && query('[data-role="gpt-admin-settings"]')),
     onAuthenticated:function () { syncContext(true); },
     onSignedOut:function () {
@@ -146,12 +188,17 @@
       scheduler.reconcile({authenticated:false});
     },
   }, authOnly ? [] : [window.FlitFancyPanelShell, window.FlitFancyVisits]);
-  const chat = query('[data-role="chat-log"]') ? createModule("对话", serverOnline ? window.FlitFancyConsoleDialogue : window.FlitFancyConsoleChat, {
+  const chat = (serverOnline || !tianxinRoot) && query('[data-role="chat-log"]') ? createModule("对话", serverOnline ? window.FlitFancyConsoleDialogue : window.FlitFancyConsoleChat, {
     query:query, sendRequest:sendRequest, publicBase:PUBLIC_BASE, fetchPublic:fetchPublic,
+    title:tianxinRoot ? "与小流萤对话" : undefined,
     isServerOnline:function () { return serverOnline; },
     isAdmin:function () { return !!call(admin,"token"); },
     setStatus:function (text) { query('[data-role="chat-status"]').textContent = text || ""; },
   }) : null;
+  const tianxin = tianxinRoot ? createModule("天心", window.FlitFancyTianxin, {
+    root:tianxinRoot, request:request, adminHost:serverOnline, readWords:readTianxinWords,
+    openLogin:function () { call(admin,"enterManagement"); },
+  }, [window.FlitFancySensorState, window.FlitFancyPresenceTranspose]) : null;
   const gpt = query('[data-role="gpt-chat-panel"]') ? createModule("模型对话", window.FlitFancyConsoleGPT, {
     query:query, request:request, publicMode:!serverOnline, publicBase:PUBLIC_BASE,
   }) : null;
@@ -175,6 +222,12 @@
     isAdmin:function () { return !!call(admin,"token"); },
     onLoginRequired:function () { updateLoginRequired(true); },
   }) : null;
+  const flitime = query('[data-flitime="form"]') ? createModule("Flitime", window.FlitFancyConsoleFlitime, {
+    query:query, request:request, scheduler:scheduler, ota:window.FlitFancySensorOta,
+    isServerOnline:function () { return serverOnline; },
+    isAdmin:function () { return !!call(admin,"token"); },
+    onLoginRequired:function () { syncContext(); updateLoginRequired(true); },
+  }, [window.FlitFancySensorOta, window.FlitFancyPresenceTranspose]) : null;
   const launcher = query('[data-role="launcher-panel"]') ? createModule("本机启动", window.FlitFancyConsoleLauncher, {
     query:query, request:request, scheduler:scheduler,
     isServerOnline:function () { return serverOnline; },
@@ -204,17 +257,19 @@
   }) : null;
 
   function clearPrivateViews() {
+    rememberSensorMode(null);
     if (sensorSourceToggle) { sensorSourceToggle.hidden = true; sensorSourceToggle.textContent = "查看本机实时"; }
-    if (sensorMode === "local") {
-      sensorMode = "public";
-      call(sensors,"render",[]);
-      if (sensorSource) sensorSource.textContent = "等待公开快照";
-    }
+    setSensorMode("public");
     call(chat,"updateState",null);
     call(gpt,"clearPrivate");
     call(gptSettings,"clearPrivate");
     call(consultations,"clearPrivate");
-    for (const module of [audio,sensorOta,activity,bridge,launcher,sensors,heartbeats,collectors]) call(module,"clearPrivate");
+    call(tianxin,"setAuthenticated",false);
+    if (tianxinRoot) {
+      dialogueRevision = "";
+      window.FlitFancyFooterLyrics?.render(null);
+    }
+    for (const module of [audio,sensorOta,flitime,activity,bridge,launcher,sensors,heartbeats,collectors]) call(module,"clearPrivate");
   }
   function syncContext(runNow) {
     const signedIn = !!call(admin,"token");
@@ -222,7 +277,8 @@
     if (authenticated !== signedIn) {
       authenticated = signedIn; authRevision++;
       if (!signedIn) clearPrivateViews();
-    }
+      else if (serverOnline) setSensorMode(restoreSensorMode());
+    } else if (runNow && serverOnline && signedIn) setSensorMode(restoreSensorMode(sensorMode));
     if (sensorSourceToggle) {
       sensorSourceToggle.hidden = !(serverOnline && signedIn);
       sensorSourceToggle.disabled = !backendReady;
@@ -231,6 +287,8 @@
     call(gpt,"setAuthenticated",serverOnline ? signedIn : true);
     call(gptSettings,"setAuthenticated",signedIn);
     call(consultations,"setAuthenticated",signedIn);
+    call(tianxin,"setAuthenticated",serverOnline && signedIn);
+    call(flitime,"setAuthenticated",signedIn);
     if (!online) { setStatus(false,'网络离线'); call(services,'update',null); }
     scheduler.reconcile({authenticated:signedIn,hidden:!!document.hidden,
       online:online,runNow:runNow === true});
@@ -267,16 +325,40 @@
   }
   async function refreshSensors() {
     const epoch = authRevision;
-    if (sensorMode === "public") return readPublicSensors();
-    if (!serverOnline || !backendReady || !call(admin,"token")) return {skipped:true};
+    const mode = sensorMode;
+    const sourceEpoch = sensorRevision;
+    if (mode === "local" && (!serverOnline || !backendReady || !call(admin,"token"))) return {skipped:true};
+    const isCurrent = () => epoch === authRevision && sourceEpoch === sensorRevision;
     try {
-      const latest = await request("/api/sensors/latest");
-      if (epoch !== authRevision || sensorMode !== "local") return {skipped:true};
-      (latest.rows || []).forEach(function (row) { call(sensors,"notePressure",row); });
-      call(sensors,"render",latest.rows || []);
-      if (sensorSource) sensorSource.textContent = "本机实时";
+      const rows = await readSensorRows(mode);
+      if (!isCurrent()) return {skipped:true};
+      rows.forEach(function (row) { call(sensors,"notePressure",row); });
+      call(sensors,"render",rows);
+      if (sensorSource) sensorSource.textContent = mode === "local" ? "本机实时" : "公开快照";
       return {ok:true};
-    } catch (error) { return epoch === authRevision ? {ok:false,status:error.status} : {skipped:true}; }
+    } catch (error) { return isCurrent() ? {ok:false,status:error.status} : {skipped:true}; }
+  }
+
+  async function refreshTianxinDialogue() {
+    const epoch = authRevision;
+    try {
+      const state = await request("/api/audio/status", {cache:"no-store"});
+      if (epoch !== authRevision) return {skipped:true};
+      call(chat,"updateState",state);
+      window.FlitFancyFooterLyrics?.render(state);
+      const revision = state?.conversation?.revision;
+      if (revision && revision !== dialogueRevision) {
+        const conversationChanged = Boolean(dialogueRevision);
+        dialogueRevision = revision;
+        if (conversationChanged && tianxinJob) void tianxinJob.refresh({rerun:true});
+      }
+      return {ok:true};
+    } catch (error) {
+      if (epoch !== authRevision) return {skipped:true};
+      call(chat,"updateState",null);
+      window.FlitFancyFooterLyrics?.render(null);
+      return {ok:false,status:error.status};
+    }
   }
 
   scheduler.register({id:"site-status",label:"服务状态",page:pageName,interval:SENSOR_REFRESH_MS,
@@ -287,7 +369,9 @@
     disabledReason:function () { return '等待服务状态'; },run:refreshSensors}) : null;
   if (sensorSourceToggle && sensorJob) sensorSourceToggle.addEventListener("click", function () {
     if (!serverOnline || !backendReady || !call(admin,"token")) return;
-    sensorMode = sensorMode === "public" ? "local" : "public";
+    const mode = sensorMode === "public" ? "local" : "public";
+    rememberSensorMode(mode);
+    setSensorMode(mode);
     sensorSourceToggle.textContent = sensorMode === "local" ? "查看公开快照" : "查看本机实时";
     void sensorJob.refresh({rerun:true});
   });
@@ -297,11 +381,15 @@
     interval:CONFIG_REFRESH_MS,hidden:"pause",run:function () { return gpt.instance.refreshStatus(); }});
   if (consultations) scheduler.register({id:"consultations",label:"咨询记录",page:pageName,
     interval:SENSOR_REFRESH_MS,requiresAuth:true,hidden:"pause",run:function () { return consultations.instance.refresh(); }});
+  const tianxinJob = tianxin && serverOnline ? scheduler.register({id:"tianxin-turn",label:"天心回合",page:pageName,
+    interval:15000,requiresAuth:true,hidden:"pause",run:function () { return tianxin.instance.refresh(); }}) : null;
+  if (tianxinRoot && chat && serverOnline) scheduler.register({id:"tianxin-dialogue",label:"天心对话",page:pageName,
+    interval:2500,requiresAuth:true,hidden:"pause",run:refreshTianxinDialogue});
 
   call(sensors,"render",[]);
   call(services,"update",null);
   syncContext();
-  for (const module of [admin,chat,gpt,gptSettings,consultations,audio,sensorOta,launcher,bridge,activity,heartbeats,collectors]) call(module,"start");
+  for (const module of [admin,chat,gpt,gptSettings,consultations,audio,sensorOta,flitime,launcher,bridge,activity,heartbeats,collectors]) call(module,"start");
   if (!serverOnline) setStatus(false,sensors ? "公开感知" : "公开访问");
   scheduler.start();
   document.addEventListener("visibilitychange",function () { syncContext(); });
@@ -309,13 +397,14 @@
     window.addEventListener("online",function () { syncContext(true); });
     window.addEventListener("offline",function () { syncContext(); });
     window.addEventListener("pagehide",function (event) {
+      call(tianxin,'setAuthenticated',false);
       if (event && event.persisted) {
         scheduler.reconcile({hidden:true,online:false});
         call(heartbeats,'clearPrivate');
         return;
       }
       scheduler.dispose();
-      for (const module of [gpt,gptSettings,consultations,audio,sensorOta,activity,sensors,launcher,bridge,heartbeats,collectors]) call(module,"dispose");
+      for (const module of [gpt,gptSettings,consultations,audio,sensorOta,flitime,activity,sensors,launcher,bridge,heartbeats,collectors]) call(module,"dispose");
     });
     window.addEventListener('pageshow',function (event) { if (event.persisted) syncContext(true); });
   }

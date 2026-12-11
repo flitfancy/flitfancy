@@ -3,39 +3,58 @@
 
   function create(options) {
     const opts = options || {}, query = opts.query || (selector => document.querySelector(selector));
+    const target = Object.assign({
+      role: "sensor-ota", name: "感知板", fileName: "FIREFLY-SENSE", route: "/api/sensors",
+      jobId: "sensor-device", prefixBytes: 320, refreshClosed: false,
+      uploadPath: () => "/api/sensors/firmware",
+      confirmed: (next, result) => next.boot_partition !== result.previous_partition,
+    }, opts.target);
     const elements = {};
     for (const name of ["toggle", "panel", "file", "select", "start", "name", "status", "version", "progress"])
-      elements[name] = query('[data-role="sensor-ota-' + name + '"]');
+      elements[name] = query('[data-role="' + target.role + '-' + name + '"]');
     let device = null, file = null, phase = "", message = "", revision = 0, stopped = false;
     let job = null, xhr = null, waitTimer = null, waitResolve = null;
     const authenticated = () => opts.isAdmin() && opts.isServerOnline();
     const busy = () => phase === "uploading" || phase === "rebooting";
+    let reportedBusy = false;
+
+    function acceptDevice(next) {
+      device = next;
+      if (opts.onStatus) opts.onStatus(next);
+    }
 
     function render() {
       const connected = Boolean(device && device.board_connected);
       elements.version.textContent = device && device.firmware_version ? "当前 v" + device.firmware_version : "版本未获取";
-      elements.name.textContent = file ? file.name + " · " + (file.size / 1048576).toFixed(2) + " MiB" : "选择 FIREFLY-SENSE 应用固件";
+      elements.name.textContent = file ? file.name + " · " + (file.size / 1048576).toFixed(2) + " MiB" : "选择 " + target.fileName + " 应用固件";
       elements.select.disabled = !authenticated() || busy() || Boolean(device && device.busy);
-      elements.start.disabled = Boolean(!authenticated() || busy() || !file || !connected || !device.ota_supported || device.busy);
+      elements.start.disabled = Boolean(!authenticated() || busy() || !file || !connected || !device.ota_supported ||
+        device.busy || file.size > device.max_firmware_bytes);
       elements.toggle.disabled = busy();
-      elements.status.textContent = message || (!authenticated() ? "登录管理后可升级感知板固件" :
-        !connected ? "请先连接感知板" : !device.ota_supported ? "当前固件不支持 OTA" :
-        device.busy ? "感知板正在处理升级" : file ? "固件已就绪，可以开始升级" : "选择固件后即可升级");
+      elements.status.textContent = message || (!authenticated() ? "登录管理后可升级" + target.name + "固件" :
+        !connected ? "请先连接" + target.name : !device.ota_supported ? "当前固件不支持 OTA" :
+        device.busy ? target.name + "正在处理请求" : file && file.size > device.max_firmware_bytes
+          ? "固件大于设备可用空间" : file ? "固件已就绪，可以开始升级" : "选择固件后即可升级");
+      if (reportedBusy !== busy()) {
+        reportedBusy = busy();
+        if (opts.onBusyChange) opts.onBusyChange(reportedBusy);
+      }
     }
 
     async function refresh() {
-      if (stopped || !authenticated() || busy() || elements.panel.hidden) return {skipped: true};
+      if (stopped || !authenticated() || busy() || (elements.panel.hidden && !target.refreshClosed)) return {skipped: true};
       const epoch = revision;
       try {
-        const next = await opts.request("/api/sensors/device");
+        const next = await opts.request(target.route + "/device");
         if (epoch !== revision) return {skipped: true};
-        device = next;
+        if (target.refreshClosed && next.busy) return {skipped: true};
+        acceptDevice(next);
         render();
         return {ok: true};
       } catch (error) {
         if (epoch !== revision) return {skipped: true};
         if (error.status === 401) { clearPrivate(); if (opts.onLoginRequired) opts.onLoginRequired(); }
-        else { device = null; message = error.message; render(); }
+        else { acceptDevice(null); message = error.message; render(); }
         return {ok: false, status: error.status};
       }
     }
@@ -51,7 +70,7 @@
       return new Promise((resolve, reject) => {
         const request = new global.XMLHttpRequest();
         xhr = request;
-        request.open("POST", "/api/sensors/firmware");
+        request.open("POST", target.uploadPath(device));
         request.timeout = 180000;
         request.setRequestHeader("Content-Type", "application/octet-stream");
         request.setRequestHeader("Authorization", "Bearer " + global.FlitFancyAdmin.token());
@@ -86,7 +105,7 @@
       try {
         const result = await upload(file);
         if (epoch !== revision) return;
-        phase = "rebooting"; message = "校验通过，等待感知板重启…";
+        phase = "rebooting"; message = "校验通过，等待" + target.name + "重启…";
         elements.progress.value = 100; render();
         const deadline = Date.now() + 90000;
         let complete = false;
@@ -94,10 +113,10 @@
           await pause();
           if (epoch !== revision || stopped) return;
           try {
-            const next = await opts.request("/api/sensors/device");
+            const next = await opts.request(target.route + "/device");
             if (epoch !== revision) return;
-            if (next.board_connected && next.boot_partition !== result.previous_partition) {
-              device = next; complete = true; break;
+            if (next.board_connected && target.confirmed(next, result)) {
+              acceptDevice(next); complete = true; break;
             }
           } catch (error) {
             if (error.status === 401) throw error;
@@ -106,8 +125,8 @@
         if (epoch !== revision) return;
         if (complete) {
           file = null; elements.file.value = "";
-          message = "升级完成，感知板已重新连接";
-        } else { device = null; message = "固件已写入，暂未重新连接；请稍后重新展开面板确认"; }
+          message = "升级完成，" + target.name + "已重新连接";
+        } else { acceptDevice(null); message = "固件已写入，暂未确认重启结果，请刷新设备状态"; }
       } catch (error) {
         if (epoch !== revision) return;
         if (error.status === 401) { clearPrivate(); if (opts.onLoginRequired) opts.onLoginRequired(); return; }
@@ -145,14 +164,15 @@
       elements.file.addEventListener("change", () => {
         if (!authenticated() || busy()) return;
         const selected = elements.file.files[0];
-        file = selected && /\.bin$/i.test(selected.name) && selected.size >= 320 && selected.size <= 0x640000 ? selected : null;
-        message = selected && !file ? "请选择不超过 6.25 MiB 的感知板应用固件 .bin" : "";
+        file = selected && /\.bin$/i.test(selected.name) && selected.size >= target.prefixBytes && selected.size <= 0x640000 ? selected : null;
+        message = selected && !file ? "请选择不超过 6.25 MiB 的" + target.name + "应用固件 .bin" : "";
         elements.progress.hidden = true; render();
       });
       elements.start.addEventListener("click", upgrade);
       if (opts.scheduler) job = opts.scheduler.register({
-        id: "sensor-device", label: "感知板固件", page: "presence", interval: 5000,
-        requiresAuth: true, hidden: "pause", enabled: () => !stopped && authenticated() && !elements.panel.hidden && !busy(),
+        id: target.jobId, label: target.name + (target.refreshClosed ? "连接" : "固件"), page: "presence",
+        interval: target.refreshClosed ? 10000 : 5000, requiresAuth: true, hidden: "pause",
+        enabled: () => !stopped && authenticated() && (target.refreshClosed || !elements.panel.hidden) && !busy(),
         disabledReason: () => !authenticated() ? "登录后刷新" : busy() ? "正在升级" : "升级面板已收起", run: refresh,
       });
       render();
@@ -162,7 +182,7 @@
       stopped = true; clearPrivate();
       if (job) { job.unregister(); job = null; }
     }
-    return {start, refresh, clearPrivate, dispose};
+    return {start, refresh, clearPrivate, dispose, busy};
   }
   global.FlitFancySensorOta = {create};
 })(window);

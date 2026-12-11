@@ -22,6 +22,11 @@
   overflow: hidden;
 }
 
+.observations-page [data-role="lyrics-footer"] {
+  position: relative;
+  flex: 0 0 auto;
+}
+
 .obs-stage,
 .obs-viewport {
   position: absolute;

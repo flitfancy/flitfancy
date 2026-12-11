@@ -18,11 +18,17 @@ for (const length of [0,1,55,56,63,64,65,127,128,129,65537,1048593]) {
 }
 assert.equal(hashTimers,0,'hashing must not depend on timers throttled in background browser tabs');
 await assert.rejects(window.FlitFancyBridgeHash.fileHash(new Blob(['abc']),()=>{},()=>true),/暂停/);
+const fileHash=window.FlitFancyBridgeHash.fileHash;
+const preparations=new Map();
+window.FlitFancyBridgeHash.fileHash=(selected,...args)=>{
+  preparations.set(selected,(preparations.get(selected)||0)+1);
+  return fileHash(selected,...args);
+};
 function element(){return {hidden:false,value:'',textContent:'',disabled:false,files:[],listeners:{},addEventListener(n,f){this.listeners[n]=f;},fire(n,e={}){return this.listeners[n]?.(e);},click(){}};}
 const nodes=new Map(), get=n=>{if(!nodes.has(n))nodes.set(n,element());return nodes.get(n);};
 const root={querySelector:s=>get(s.match(/"([^"]+)"/)[1])};
-vm.runInNewContext(fs.readFileSync(new URL('../docs/assets/console-bridge.js',import.meta.url),'utf8'),{window,Blob,setTimeout});
-let signedIn=false,tasks=[],requests=[],lostChunk=false,hold=null;
+vm.runInNewContext(fs.readFileSync(new URL('../docs/assets/console-bridge.js',import.meta.url),'utf8'),{window,Blob,setTimeout,AbortController});
+let signedIn=false,tasks=[],requests=[],lostChunk=false,hold=null,fastUpload;
 const settings={configured:true,root:'test/inbox',chunk_bytes:4194304,max_file_bytes:21474836480};
 const opts={query:()=>root,isAdmin:()=>signedIn,isServerOnline:()=>true,async request(url,options){
   requests.push({url,options});
@@ -30,6 +36,7 @@ const opts={query:()=>root,isAdmin:()=>signedIn,isServerOnline:()=>true,async re
   if (url.endsWith('/config')) return settings;
   if (url.endsWith('/status')) return {tasks:structuredClone(tasks)};
   if (!options) return structuredClone(tasks[0]);
+  if (url.includes('/stream?') || url.includes('/part?')) return fastUpload(url,options);
   if (url.includes('/chunk?')) {
     assert.equal(options.headers['Content-Type'],'application/octet-stream');
     tasks[0].received_bytes+=options.body.size;
@@ -55,12 +62,15 @@ assert.equal(get('message').textContent,'','old completed transfers must not res
 tasks=[];
 const file=new Blob([randomBytes(600000)]);Object.defineProperty(file,'name',{value:'<unsafe>.bin'});
 get('file').files=[file];await get('file').fire('change');
+assert.equal(preparations.get(file),1,'selection starts computing the digest before a transfer is sent');
+assert.equal(requests.some(r=>r.options),false,'preparation only reads the local file');
 assert.equal(get('selected').textContent,'<unsafe>.bin · 585.9 KB');
 assert.equal(get('path').value,'<unsafe>.bin');get('path').value='sample.bin';
 lostChunk=true;await get('send').fire('click');
 assert.match(get('message').textContent,/暂停/);assert.equal(tasks[0].received_bytes,262144);
 assert.equal(get('send').textContent,'继续上传');
 await get('send').fire('click');assert.equal(tasks[0].state,'sending');
+assert.equal(preparations.get(file),1,'a resumed upload reuses the digest for its selected file');
 assert.equal(tasks[0].received_bytes,file.size);assert.equal(get('send').disabled,true);
 tasks[0].state='succeeded';tasks[0].sent_bytes=file.size;await module.refresh();assert.match(get('message').textContent,/校验通过/);
 assert.equal(get('job').hidden,false,'the current upload still shows its completion result');
@@ -103,14 +113,110 @@ let resolveEntry;
 const dropping=get('drop').fire('drop',{preventDefault(){},dataTransfer:{files:[folder],items:[{kind:'file',webkitGetAsEntry:()=>({name:'normal.txt',isFile:true,file:resolve=>{resolveEntry=resolve;}})}]}});
 signedIn=false;module.clearPrivate();resolveEntry(actualFile);await dropping;
 assert.equal(get('selected').textContent,'');assert.equal(get('body').hidden,true);
+
+// A single direct request uploads the remaining Blob. Pause aborts the request,
+// then the next attempt starts at the offset the server saved during disconnect.
+settings.upload_mode='stream';
+signedIn=true;tasks=[];await module.refresh();
+const fastFile=new Blob(['abcdefghijklmnopqr']);
+Object.defineProperty(fastFile,'name',{value:'fast.bin'});
+get('file').files=[fastFile];await get('file').fire('change');
+let streamStarted;
+const entered=new Promise(resolve=>{streamStarted=resolve;});
+fastUpload=(url,options)=>new Promise((resolve,reject)=>{
+  assert.match(url,/\/stream\?id=fixture&offset=0$/);
+  assert.equal(options.body.size,fastFile.size);
+  assert.equal(options.upload,true);
+  options.onUploadProgress(7);
+  options.signal.addEventListener('abort',()=>{
+    tasks[0].received_bytes=7;
+    reject(new Error('paused'));
+  },{once:true});
+  streamStarted();
+});
+const streaming=get('send').fire('click');
+await entered;
+assert.equal(get('receive').value,7/fastFile.size);
+get('pause').fire('click');
+await streaming;
+assert.match(get('message').textContent,/暂停/);
+fastUpload=async(url,options)=>{
+  assert.match(url,/\/stream\?id=fixture&offset=7$/);
+  assert.equal(await options.body.text(),'hijklmnopqr');
+  tasks[0].received_bytes+=options.body.size;
+  return structuredClone(tasks[0]);
+};
+await get('send').fire('click');
+assert.equal(tasks[0].state,'sending');
+
+// The first wave is sent concurrently. After one lost request the client reads
+// the server's sparse checkpoint, and skips the three already stored parts.
+settings.upload_mode='parallel';settings.chunk_bytes=4;settings.upload_window=4;
+tasks=[];module.clearPrivate();await module.refresh();
+get('file').files=[fastFile];await get('file').fire('change');
+let waveReady,releaseWave;
+const waveEntered=new Promise(resolve=>{waveReady=resolve;});
+const waveGate=new Promise(resolve=>{releaseWave=resolve;});
+const offsets=[];
+fastUpload=async(url,options)=>{
+  const offset=Number(new URL(url,'https://console.flitfancy.com').searchParams.get('offset'));
+  assert.equal(options.upload,true);
+  assert.equal(options.body.size,Math.min(4,fastFile.size-offset));
+  offsets.push(offset);
+  if (offsets.length<=4) {
+    if (offsets.length===4) waveReady();
+    await waveGate;
+    if (offset===0) throw new Error('disconnected');
+  }
+  const current=tasks[0];
+  current.received_parts ??={};
+  current.received_parts[offset]=options.body.size;
+  while (current.received_parts[current.received_bytes]) {
+    const next=current.received_bytes;
+    current.received_bytes+=current.received_parts[next];
+    delete current.received_parts[next];
+  }
+  return structuredClone(current);
+};
+const parallel=get('send').fire('click');
+await waveEntered;
+assert.deepEqual(offsets,[0,4,8,12]);
+releaseWave();
+await parallel;
+assert.match(get('message').textContent,/暂停/);
+await get('send').fire('click');
+assert.deepEqual(offsets,[0,4,8,12,0,16]);
+assert.equal(tasks[0].received_bytes,fastFile.size);
+assert.equal(tasks[0].state,'sending');
+
 // Shared request helper preserves explicit binary content type and still defaults JSON.
-let sentHeaders;
+let sentHeaders,xhr;
+class FixtureXHR {
+  constructor() { this.upload={};this.headers={};xhr=this; }
+  open(method,url) { this.method=method;this.url=url; }
+  setRequestHeader(name,value) { this.headers[name]=value; }
+  send(body) { this.body=body; }
+  abort() { this.onabort(); }
+}
 const coreWindow={location:{hostname:'localhost'}};
+const fixtureSession='fixture-session';
 vm.runInNewContext(fs.readFileSync(new URL('../docs/assets/admin-core.js',import.meta.url),'utf8'),{
-  window:coreWindow,sessionStorage:{getItem:()=>'',removeItem(){}},AbortController,setTimeout,clearTimeout,
+  window:coreWindow,sessionStorage:{getItem:()=>fixtureSession,removeItem(){}},AbortController,setTimeout,clearTimeout,XMLHttpRequest:FixtureXHR,
   fetch:async(url,options)=>{sentHeaders=options.headers;return {ok:true,status:200,json:async()=>({})};},
 });
 await coreWindow.FlitFancyAdmin.request('/api/bridge/transfers/chunk',{method:'POST',body:new Blob(['abc']),headers:{'Content-Type':'application/octet-stream'}});
 assert.equal(sentHeaders['Content-Type'],'application/octet-stream');
 await coreWindow.FlitFancyAdmin.request('/api/test',{method:'POST',body:'{}'});assert.equal(sentHeaders['Content-Type'],'application/json');
+const controller=new AbortController();
+let uploaded;
+const pending=coreWindow.FlitFancyAdmin.request('/api/bridge/transfers/stream',{
+  method:'POST',upload:true,body:fastFile,headers:{'Content-Type':'application/octet-stream'},
+  signal:controller.signal,onUploadProgress:bytes=>{uploaded=bytes;},
+});
+assert.equal(xhr.headers.Authorization,'Bearer '+fixtureSession);
+assert.equal(xhr.body,fastFile);
+xhr.upload.onprogress({loaded:5});
+assert.equal(uploaded,5);
+controller.abort();
+await assert.rejects(pending,/暂停/);
 console.log('bridge UI: incremental hash, auth, upload, lost response resume, recovery and logout races passed');

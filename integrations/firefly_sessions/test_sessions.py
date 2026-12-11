@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 import unittest
 import uuid
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -129,6 +130,33 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         result = self.client.get('/v1/dialogue').json()['session_history']['controls'][-1]
         self.assertEqual(result['phase'], 'error')
         self.assertIn('可能已切换', result['error'])
+        self.assertEqual(self.manager.creations, 1)
+
+    async def test_restarted_plugin_reconciles_a_claim_without_repeating_it(self):
+        key = str(uuid.uuid4())
+        self.assertEqual(self.submit('new', key=key).status_code, 202)
+        claimed = await self.sessions.post('/v1/dialogue/conversations/claim',
+            {'request_id': key, 'instance_id': getattr(self.sessions, 'instance_id', str(uuid.uuid4()))})
+        self.assertTrue(claimed['run'])
+        await self.manager.new_conversation(self.manager.umo, 'qq-test', 'firefly')
+        # The first plugin exited after creating the conversation and before reporting its result.
+        replacement = FireflySessions(self.bridge, 'http://127.0.0.1:7865')
+        after_wait = time.time() + 121
+        with patch('ffv_dialogue_sessions.time', SimpleNamespace(time=lambda: after_wait)):
+            await replacement.publish_catalog()
+            controls = self.client.get('/v1/dialogue').json()['session_history']['controls']
+            self.assertEqual(controls[-1]['phase'], 'uncertain', 'a fresh catalog alone must not discard a claim')
+            await self.bridge._sync_history()
+            self.state['conversation']['updated_at'] = after_wait
+            await self.sessions.publish_catalog()
+            self.assertEqual(self.client.get('/v1/dialogue').json()['session_history']['controls'][-1]['phase'], 'uncertain')
+            await replacement.publish_catalog()
+            snapshot = self.client.get('/v1/dialogue').json()
+            self.assertEqual(snapshot['session_history']['controls'][-1]['phase'], 'error')
+            self.assertEqual(snapshot['conversation_id'], 'new-1')
+            self.assertEqual(self.submit('new', key=key).json()['phase'], 'error')
+            self.assertEqual(self.client.post('/v1/dialogue/messages',
+                json={'text': 'continue', 'request_id': str(uuid.uuid4())}).status_code, 202)
         self.assertEqual(self.manager.creations, 1)
 
     async def test_waits_for_the_same_astrbot_turn_lock(self):

@@ -38,14 +38,16 @@
   }
 
   function currentLyric(lyrics, position) {
-    if (!Array.isArray(lyrics) || !lyrics.length) return "";
-    const seconds = Math.max(0, Number(position) || 0);
-    let current = "";
-    for (let index = 0; index < lyrics.length; index += 1) {
-      if (Number(lyrics[index].time) > seconds) break;
-      current = String(lyrics[index].text || "").trim();
-    }
-    return current;
+    return global.FlitFancyFooterLyrics?.currentLyric(lyrics, position) || "";
+  }
+
+  function audioFormat(metadata) {
+    const rate = Number(metadata?.decoded_rate);
+    if (!(rate > 0)) return "";
+    const bits = String(metadata.decoded_format || "s16le").match(/^s(16|32)le$/)?.[1];
+    if (!bits) return "";
+    const channels = Number(metadata.decoded_channels || 1);
+    return `${rate / 1000} kHz / ${bits}-bit / ${channels === 1 ? "单声道" : channels + " 声道"}`;
   }
 
   function vadPresentation(state) {
@@ -114,6 +116,7 @@
     const request = opts.request;
     const isServerOnline = opts.isServerOnline || function () { return false; };
     const isAdmin = opts.isAdmin || function () { return false; };
+    const music = global.FlitFancyPresenceMusic?.create({ query, request, refresh, isAdmin });
     const history = global.FlitFancyAudioHistory ? global.FlitFancyAudioHistory.create({
       query: query, request: request, isServerOnline: function () { return isServerOnline() && isAdmin(); },
       scheduler: opts.scheduler,
@@ -145,6 +148,7 @@
       recording: query('[data-role="audio-recording"]'),
       file: query('[data-role="audio-file"]'),
       drop: query('[data-role="audio-drop"]'),
+      decodeNote: query('[data-role="audio-decode-note"]'),
       source: query('[data-role="audio-source"]'),
       volume: query('[data-role="audio-volume"]'),
       volumeText: query('[data-role="audio-volume-text"]'),
@@ -235,6 +239,9 @@
     }
 
     function renderUnavailable(message) {
+      if (music) music.clear(message);
+      global.FlitFancyFooterLyrics?.render(null);
+      if (elements.decodeNote) elements.decodeNote.textContent = "本机解码 · 等待音频服务";
       showPlaybackPanel(false);
       showSpectrum(null);
       if (opts.onState) opts.onState(null);
@@ -281,6 +288,11 @@
         return;
       }
       const connected = Boolean(state.board_connected);
+      if (music) music.render(state);
+      if (elements.decodeNote) {
+        const configured = audioFormat(state.media_format) || "48 kHz / 16-bit / 单声道";
+        elements.decodeNote.textContent = "本机解码 · " + (connected ? configured : "等待板子连接");
+      }
       const ready = state.model === "ready";
       elements.modelStatus.textContent = "SenseVoice " + ({ ready: "就绪", loading: "加载中", error: "异常" }[state.model] || "未就绪");
       elements.modelStatus.dataset.state = state.model || "offline";
@@ -372,6 +384,7 @@
         : Math.max(0, Math.min(100, Number(state.play_progress) || 0));
       elements.progress.style.width = progress + "%";
       const lyric = currentLyric(state.lyrics, state.play_position);
+      global.FlitFancyFooterLyrics?.render(state);
       elements.lyrics.textContent = lyric || (state.lyrics_source
         ? "前奏 / 间奏"
         : "未找到同名 LRC 歌词");
@@ -381,9 +394,9 @@
         elements.playName.textContent = (uploadError ? uploadName : state.play_name) || "音频播放";
         elements.playStatus.textContent = failed ? "未能开始播放" : state.play_status || "等待拖入音频";
         elements.playPercent.textContent = failed && !receiving ? "失败" : progress.toFixed(1) + "%";
-        elements.playFormat.textContent = state.metadata
-          ? "实际输出 · " + (Number(state.metadata.decoded_rate) / 1000) + " kHz / 16-bit / 单声道" : "";
-        elements.playFormat.hidden = !state.metadata;
+        const actual = audioFormat(state.metadata);
+        elements.playFormat.textContent = actual ? "实际输出 · " + actual : "";
+        elements.playFormat.hidden = !actual;
         elements.playTransport.textContent = receiving
           ? "已接收 " + ((Number(state.upload_received) || 0) / 1048576).toFixed(1) +
             " / " + ((Number(state.upload_total) || 0) / 1048576).toFixed(1) + " MB"

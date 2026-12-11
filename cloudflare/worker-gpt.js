@@ -21,6 +21,8 @@ const PROVIDERS = {
 const CHAT_PROVIDERS = ["openai", "deepseek", "mimo", "custom", "custom2", "custom3"];
 const DAILY_TABLE = "CREATE TABLE IF NOT EXISTS model_gateway_daily(day TEXT PRIMARY KEY, requests INTEGER NOT NULL)";
 const CONFIG_TABLE = "CREATE TABLE IF NOT EXISTS model_gateway_config(id INTEGER PRIMARY KEY CHECK(id = 1), data TEXT NOT NULL)";
+const CONFIG_LEASE_TABLE = `CREATE TABLE IF NOT EXISTS model_gateway_config_lease(
+  id INTEGER PRIMARY KEY CHECK(id = 1), owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`;
 const ERROR = {
   invalid_provider: "请选择有效的模型服务。",
   invalid_model: "请输入有效的模型名称。",
@@ -33,6 +35,9 @@ const ERROR = {
   profile_changed: "模型配置已改变，请开启新对话。",
   daily_limit: "访客今日对话次数已用完。",
   invalid_messages: "对话内容为空或过长。",
+  images_unsupported: "当前接口不支持附件输入。",
+  image_generation_unsupported: "当前接口不支持生成图片。",
+  config_conflict: "另一个模型设置正在保存，请稍后刷新并重试。",
   invalid_purpose: "模型请求用途无效。",
   invalid_effort: "当前模型不支持这个思考强度。",
   upstream_error: "模型服务暂时无法完成请求。",
@@ -183,7 +188,7 @@ async function updateSecret(env, name, value) {
   try { data = await response.json(); } catch { throw new GatewayError("manager_error", 502); }
   if (!data || data.success !== true) throw new GatewayError("manager_error", 502);
 }
-async function cleanupOldModels(env, config, body) {
+async function cleanupOldModels(env, config, body, owner) {
   const current = profile(env, config, "openai");
   if (body.confirm !== "remove-old-models" || config.selected !== "openai" || !current.configured ||
       body.profile_id !== await profileId(current)) throw new GatewayError("cleanup_not_ready", 409);
@@ -204,7 +209,9 @@ async function cleanupOldModels(env, config, body) {
     // JSON modification happens inside D1: do not overwrite newer unrelated settings.
     const result = await env.DB.prepare(`UPDATE model_gateway_config
       SET data = json_remove(data, '$.profiles.legacy', '$.profiles.deepseek', '$.profiles.mimo', '$.profiles.custom')
-      WHERE id = 1 AND json_extract(data, '$.selected') = 'openai'`).run();
+      WHERE id = 1 AND json_extract(data, '$.selected') = 'openai'
+        AND EXISTS (SELECT 1 FROM model_gateway_config_lease
+          WHERE id = 1 AND owner = ? AND expires_at > ?)`).bind(owner, Date.now()).run();
     if (result?.meta?.changes !== 1) throw new Error("configuration changed");
   } catch { throw new GatewayError("cleanup_partial", 503); }
   return {ok: true, pending: true};
@@ -216,6 +223,9 @@ function cleanMessages(messages, isPublic) {
   const clean = messages.map(item => {
     const limit = item && item.role === "user" ? (isPublic ? 1000 : 4000) : (isPublic ? 4000 : 12000);
     if (!item || !["user", "assistant"].includes(item.role) || typeof item.content !== "string" || !item.content.trim() || item.content.length > limit) throw new GatewayError("invalid_messages");
+    if (item.attachments != null && (!Array.isArray(item.attachments) || item.attachments.length)) {
+      throw new GatewayError("images_unsupported");
+    }
     total += item.content.length;
     return { role: item.role, content: item.content.trim() };
   });
@@ -269,21 +279,23 @@ async function infer(item, messages, purpose, effort) {
     data = JSON.parse(text);
   } catch { throw new GatewayError("invalid_response", 502); }
   const usage = normalizeUsage(data.usage);
+  const tier = typeof data.service_tier === "string" ? data.service_tier : "";
+  const incomplete = code => Object.assign(new GatewayError(code, 502), { usage, tier });
   let reply = "";
   if (item.protocol === "responses") {
-    if (data.status !== "completed") { const error = new GatewayError("incomplete_response", 502); error.usage = usage; throw error; }
+    if (data.status !== "completed") throw incomplete("incomplete_response");
     reply = (Array.isArray(data.output) ? data.output : []).filter(x => x && x.type === "message")
       .flatMap(x => Array.isArray(x.content) ? x.content : []).map(x => x && (x.type === "output_text" ? x.text : x.type === "refusal" ? x.refusal : ""))
       .filter(x => typeof x === "string" && x).join("\n").trim();
   } else {
     const choice = Array.isArray(data.choices) && data.choices[0];
-    if (!choice) throw new GatewayError("invalid_response", 502);
-    if (choice.finish_reason === "length") { const error = new GatewayError("incomplete_response", 502); error.usage = usage; throw error; }
+    if (!choice) throw incomplete("invalid_response");
+    if (choice.finish_reason === "length") throw incomplete("incomplete_response");
     reply = typeof choice.message?.content === "string" ? choice.message.content.trim() : "";
   }
-  if (!reply) { const error = new GatewayError("empty_response", 502); error.usage = usage; throw error; }
+  if (!reply) throw incomplete("empty_response");
   return { reply, provider: item.provider, provider_label: item.provider_label, model: item.model,
-    usage, service_tier: typeof data.service_tier === "string" ? data.service_tier : "" };
+    usage, service_tier: tier };
 }
 async function measuredInfer(env, item, messages, purpose, effort) {
   if (!item.configured) throw new GatewayError("not_configured", 503);
@@ -291,7 +303,7 @@ async function measuredInfer(env, item, messages, purpose, effort) {
   let result;
   try { result = await infer(item, messages, purpose, effort); }
   catch (error) {
-    await recordUsage(env, {purpose, provider: item.provider, model: item.model, effort, outcome: "error", usage: error.usage || null, tier: ""});
+    await recordUsage(env, {purpose, provider: item.provider, model: item.model, effort, outcome: "error", usage: error.usage || null, tier: error.tier || ""});
     throw error;
   }
   const recorded = await recordUsage(env, {purpose, provider: item.provider, model: item.model, effort,
@@ -299,10 +311,85 @@ async function measuredInfer(env, item, messages, purpose, effort) {
   return {...result, usage_recorded: recorded};
 }
 
+async function withModelConfigWrite(env, work) {
+  if (!env.DB) throw new GatewayError("not_configured", 503);
+  await runDdlOnce(env, CONFIG_LEASE_TABLE);
+  const owner = crypto.randomUUID();
+  const now = Date.now();
+  // Configuration metadata and secrets use separate stores. Serialize writers
+  // while the secret API is in flight, with a deadline if the isolate exits.
+  const lease = await env.DB.prepare(`INSERT INTO model_gateway_config_lease(id, owner, expires_at)
+    VALUES(1, ?, ?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at
+    WHERE model_gateway_config_lease.expires_at <= ? RETURNING owner`)
+    .bind(owner, now + 90000, now).first();
+  if (!lease) throw new GatewayError("config_conflict", 409);
+  try {
+    return await work(await readConfig(env), owner);
+  } finally {
+    try {
+      await env.DB.prepare("DELETE FROM model_gateway_config_lease WHERE id = 1 AND owner = ?").bind(owner).run();
+    } catch {
+      // An expired lease can be reclaimed on the next write.
+    }
+  }
+}
+
+async function saveModelConfig(env, config, body, owner) {
+  const name = providerName(body.provider), previous = profile(env, config, name);
+  const access = body.access;
+  if (!["off", "admin", "all"].includes(access)) throw new GatewayError("chat_disabled");
+  if (body.set_default !== undefined && typeof body.set_default !== "boolean") throw new GatewayError("invalid_provider");
+  if (body.public_enabled !== undefined && typeof body.public_enabled !== "boolean") throw new GatewayError("invalid_provider");
+  if (!Number.isInteger(body.public_daily_limit) || body.public_daily_limit < 1 || body.public_daily_limit > 200) throw new GatewayError("invalid_messages");
+  const model = typeof body.model === "string" ? body.model.trim() : "";
+  if (!validModel(model)) throw new GatewayError("invalid_model");
+  const priorEffort = config.profiles?.[name]?.default_effort || "auto";
+  const allowedEfforts = effortOptions({provider: name, model});
+  const defaultEffort = body.default_effort === undefined ? (allowedEfforts.includes(priorEffort) ? priorEffort : "auto") : body.default_effort;
+  if (!allowedEfforts.includes(defaultEffort)) throw new GatewayError("invalid_effort");
+  if (body.models !== undefined && (!Array.isArray(body.models) || body.models.length > 20 ||
+      body.models.some(value => !validModel(value)) || new Set([model, ...body.models]).size > 20)) throw new GatewayError("invalid_model");
+  const base = baseUrl(body.base_url);
+  if (name === "legacy" && (base !== previous.base_url || body.api_key !== undefined)) throw new GatewayError("key_required");
+  if (name !== "legacy" && body.api_key !== undefined && !keyValid(body.api_key, name)) throw new GatewayError("invalid_key");
+  if (name !== "legacy" && body.api_key === undefined && previous.secret && previous.secret.base_url !== base) throw new GatewayError("key_required");
+  const ready = name === "legacy" ? previous.configured : Boolean(body.api_key || (previous.configured && previous.base_url === base));
+  if (access === "all" && !ready) throw new GatewayError("not_configured");
+  if (body.api_key !== undefined) await updateSecret(env, PROVIDERS[name].secret, JSON.stringify({ base_url: base, api_key: body.api_key }));
+  if (body.public_enabled !== undefined) {
+    const allowed = new Set(Array.isArray(config.public_providers) ? config.public_providers : [config.selected || name]);
+    if (body.public_enabled) allowed.add(name); else allowed.delete(name);
+    config.public_providers = [...allowed].filter(value => CHAT_PROVIDERS.includes(value));
+  }
+  if (body.set_default !== false || !config.selected) config.selected = name;
+  config.access = access; config.public_daily_limit = body.public_daily_limit;
+  const previousModels = config.profiles?.[name]?.models;
+  const models = [...new Set([model, ...(body.models === undefined ? (Array.isArray(previousModels) ? previousModels : []) : body.models)])].slice(0, 20);
+  config.profiles = { ...(config.profiles || {}), [name]: { model, models, default_effort: defaultEffort, base_url: base } };
+  try {
+    const saved = await env.DB.prepare(`INSERT INTO model_gateway_config(id, data)
+      SELECT 1, ? WHERE EXISTS (SELECT 1 FROM model_gateway_config_lease
+        WHERE id = 1 AND owner = ? AND expires_at > ?)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data`)
+      .bind(JSON.stringify(config), owner, Date.now()).run();
+    if (saved?.meta?.changes !== 1) throw new Error("configuration lease expired");
+  } catch { throw new GatewayError(body.api_key !== undefined ? "partial_save" : "upstream_error", 503); }
+  const result = await status(env, config, name);
+  if (body.api_key !== undefined) result.pending = true;
+  return result;
+}
+
 export async function handleModelAdmin(request, env, action, ctx) {
   const denied = await adminAuthError(request, env);
   if (denied) return denied;
   try {
+    if (action === "config" || action === "cleanup-old") {
+      const parsed = await readJsonBody(request);
+      if (parsed.error) return parsed.error;
+      const save = action === "config" ? saveModelConfig : cleanupOldModels;
+      return json({ok: true, ...await withModelConfigWrite(env,
+        (config, owner) => save(env, config, parsed.body, owner))}, 200, {"Cache-Control": "no-store"});
+    }
     const config = await readConfig(env);
     if (action === "status") return json({ ok: true, ...await status(env, config, new URL(request.url).searchParams.get("provider") || undefined) }, 200, { "Cache-Control": "no-store" });
     if (action === "catalog") return json({ok: true, profiles: await catalog(env, config), selected_provider: config.selected || "legacy"}, 200, {"Cache-Control": "no-store"});
@@ -310,48 +397,8 @@ export async function handleModelAdmin(request, env, action, ctx) {
     const parsed = await readJsonBody(request);
     if (parsed.error) return parsed.error;
     const body = parsed.body;
-    if (action === "cleanup-old") return json(await cleanupOldModels(env, config, body), 200, {"Cache-Control": "no-store"});
-    if (action === "config") {
-      const name = providerName(body.provider), previous = profile(env, config, name);
-      const access = body.access;
-      if (!["off", "admin", "all"].includes(access)) throw new GatewayError("chat_disabled");
-      if (body.set_default !== undefined && typeof body.set_default !== "boolean") throw new GatewayError("invalid_provider");
-      if (body.public_enabled !== undefined && typeof body.public_enabled !== "boolean") throw new GatewayError("invalid_provider");
-      if (!Number.isInteger(body.public_daily_limit) || body.public_daily_limit < 1 || body.public_daily_limit > 200) throw new GatewayError("invalid_messages");
-      const model = typeof body.model === "string" ? body.model.trim() : "";
-      if (!validModel(model)) throw new GatewayError("invalid_model");
-      const priorEffort = config.profiles?.[name]?.default_effort || "auto";
-      const allowedEfforts = effortOptions({provider: name, model});
-      const defaultEffort = body.default_effort === undefined ? (allowedEfforts.includes(priorEffort) ? priorEffort : "auto") : body.default_effort;
-      if (!allowedEfforts.includes(defaultEffort)) throw new GatewayError("invalid_effort");
-      if (body.models !== undefined && (!Array.isArray(body.models) || body.models.length > 20 ||
-          body.models.some(value => !validModel(value)) || new Set([model, ...body.models]).size > 20)) throw new GatewayError("invalid_model");
-      const base = baseUrl(body.base_url);
-      if (name === "legacy" && (base !== previous.base_url || body.api_key !== undefined)) throw new GatewayError("key_required");
-      if (name !== "legacy" && body.api_key !== undefined && !keyValid(body.api_key, name)) throw new GatewayError("invalid_key");
-      if (name !== "legacy" && body.api_key === undefined && previous.secret && previous.secret.base_url !== base) throw new GatewayError("key_required");
-      const ready = name === "legacy" ? previous.configured : Boolean(body.api_key || (previous.configured && previous.base_url === base));
-      if (access === "all" && !ready) throw new GatewayError("not_configured");
-      if (body.api_key !== undefined) await updateSecret(env, PROVIDERS[name].secret, JSON.stringify({ base_url: base, api_key: body.api_key }));
-      if (body.public_enabled !== undefined) {
-        const allowed = new Set(Array.isArray(config.public_providers) ? config.public_providers : [config.selected || name]);
-        if (body.public_enabled) allowed.add(name); else allowed.delete(name);
-        config.public_providers = [...allowed].filter(value => CHAT_PROVIDERS.includes(value));
-      }
-      if (body.set_default !== false || !config.selected) config.selected = name;
-      config.access = access; config.public_daily_limit = body.public_daily_limit;
-      const previousModels = config.profiles?.[name]?.models;
-      const models = [...new Set([model, ...(body.models === undefined ? (Array.isArray(previousModels) ? previousModels : []) : body.models)])].slice(0, 20);
-      config.profiles = { ...(config.profiles || {}), [name]: { model, models, default_effort: defaultEffort, base_url: base } };
-      try {
-        await env.DB.prepare("INSERT INTO model_gateway_config(id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data")
-          .bind(JSON.stringify(config)).run();
-      } catch { throw new GatewayError(body.api_key !== undefined ? "partial_save" : "upstream_error", 503); }
-      const result = await status(env, config, name);
-      if (body.api_key !== undefined) result.pending = true;
-      return json({ ok: true, ...result }, 200, { "Cache-Control": "no-store" });
-    }
     if (action === "chat") {
+      if (body.image_generation != null) throw new GatewayError("image_generation_unsupported");
       const purpose = body.purpose === undefined ? "chat" : body.purpose;
       if (!["chat", "consult"].includes(purpose)) throw new GatewayError("invalid_purpose");
       if (body.provider !== undefined && !CHAT_PROVIDERS.includes(body.provider)) throw new GatewayError("invalid_provider");
@@ -393,6 +440,7 @@ export async function handleGPTChat(request, env, ctx) {
     if (!item.configured) throw new GatewayError("not_configured", 503);
     if (parsed.body.provider !== undefined && !parsed.body.profile_id) throw new GatewayError("profile_changed", 409);
     if (parsed.body.profile_id !== undefined && parsed.body.profile_id !== await profileId(item)) throw new GatewayError("profile_changed", 409);
+    if (parsed.body.image_generation != null) throw new GatewayError("image_generation_unsupported");
     const messages = cleanMessages(parsed.body.messages, true);
     const settings = await status(env, config);
     await reservePublic(env, settings.public_daily_limit);
